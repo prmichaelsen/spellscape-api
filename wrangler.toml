@@ -1,5 +1,5 @@
 name = "spellscape-api"
-main = "src/index.js"
+main = "src/index.ts"
 compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
 
@@ -7,3 +7,10 @@ compatibility_flags = ["nodejs_compat"]
 binding = "DB"
 database_name = "spellscape-db"
 database_id = "a19bcc6a-ed17-4e3b-b956-9f86ff9f3824"
+migrations_dir = "migrations"
+
+[vars]
+BETTER_AUTH_URL = "https://spellscape-api.michaelsenpatrick.workers.dev"
+# Non-secret config; set via `wrangler secret put`:
+#   BETTER_AUTH_SECRET
+#   WEBAUTHN_RPID (default: prmichaelsen.github.io)
