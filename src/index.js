@@ -152,6 +152,23 @@ async function handleSyncCollection(req, env, deviceId) {
   return json({ ok: true, count: cards.length }, 200, req);
 }
 
+async function handleGetDeck(req, env, deviceId, deckId) {
+  if (!isValidDeviceId(deviceId)) return err('invalid device_id', 400, req);
+  if (!isValidUuid(deckId)) return err('invalid deck_id', 400, req);
+
+  const device = await env.DB.prepare(
+    `SELECT linked_to FROM devices WHERE id = ?`
+  ).bind(deviceId).first();
+  const resolvedId = device?.linked_to || deviceId;
+
+  const row = await env.DB.prepare(
+    `SELECT id, name, text, updated_at FROM decks WHERE id = ? AND device_id = ?`
+  ).bind(deckId, resolvedId).first();
+
+  if (!row) return err('deck not found', 404, req);
+  return json(row, 200, req);
+}
+
 async function handleListDecks(req, env, deviceId) {
   if (!isValidDeviceId(deviceId)) return err('invalid device_id', 400, req);
 
@@ -315,6 +332,9 @@ export default {
       }
       if (resource === 'decks' && p1 && !p2 && req.method === 'GET') {
         return handleListDecks(req, env, p1);
+      }
+      if (resource === 'decks' && p1 && p2 && req.method === 'GET') {
+        return handleGetDeck(req, env, p1, p2);
       }
       if (resource === 'decks' && p1 && !p2 && req.method === 'POST') {
         return handleSaveDeck(req, env, p1);
