@@ -1,0 +1,9 @@
+name = "spellscape-api"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "spellscape-db"
+database_id = "a19bcc6a-ed17-4e3b-b956-9f86ff9f3824"
