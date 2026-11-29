@@ -60,9 +60,41 @@ const PRICE_OUTPUT_PER_M         = 20.00;
 const PRICE_CACHE_CREATION_PER_M = 5.00;
 const PRICE_CACHE_READ_PER_M     = 0.20;
 
+// ── Model config ──────────────────────────────────────────────────────────────
+const AI_MODEL = 'claude-opus-5-5';
+
+// ── Scryfall ──────────────────────────────────────────────────────────────────
+const SCRYFALL_BASE = 'https://api.scryfall.com';
+// Set types eligible for card cache (Arena-playable)
+const CACHEABLE_SET_TYPES = new Set([
+  'expansion', 'core', 'masters', 'draft_innovation', 'alchemy',
+]);
+// Maximum sets to sync per cron run (keeps single run well under 30s)
+const MAX_SETS_PER_CRON = 3;
+// Delay between Scryfall paginated requests (ms)
+const SCRYFALL_DELAY_MS = 75;
+
 // ── Caps ──────────────────────────────────────────────────────────────────────
 const MONTHLY_LIMIT_USD = 1.00;   // per user per month
 const DAILY_GLOBAL_USD  = 3.00;   // across all users per day
+
+// ── Scryfall helpers ──────────────────────────────────────────────────────────
+
+/** Minimal delay between Scryfall requests in the cron handler. */
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+/** Fetch a single Scryfall JSON page, retrying once on 429. */
+async function scryfallFetch(url: string): Promise<Response> {
+  const headers = { 'User-Agent': 'Spellscape/1.0 contact@spellscape.app' };
+  const r = await fetch(url, { headers });
+  if (r.status === 429) {
+    await sleep(2000);
+    return fetch(url, { headers });
+  }
+  return r;
+}
 
 // ── App ───────────────────────────────────────────────────────────────────────
 
@@ -367,7 +399,112 @@ app.post('/api/migration/device-to-account', async (c) => {
   return c.json({ ok: true, decks_moved: decksMoved, cards_moved: cardsMoved });
 });
 
-// ── AI search ─────────────────────────────────────────────────────────────────
+// ── AI recommendations ────────────────────────────────────────────────────────
+
+type DeckCard = { name: string; count: number };
+
+/** Build the UNKNOWN-set candidate injection block for a query. */
+async function buildCandidateBlock(
+  db: D1Database,
+  query: string,
+  deckCards: DeckCard[],
+  format: string,
+): Promise<string> {
+  // Fetch all UNKNOWN set codes for this model
+  const probes = await db.prepare(
+    `SELECT set_code FROM set_model_probes WHERE model_id = ? AND status = 'UNKNOWN'`
+  ).bind(AI_MODEL).all<{ set_code: string }>();
+  if (!probes.results?.length) return '';
+
+  const setCodes = probes.results.map(r => r.set_code);
+
+  // Determine deck color identity (for filtering)
+  let colorFilter: Set<string> | null = null;
+  if (deckCards.length > 0) {
+    // Extract colors named in query (splash detection)
+    const colorNames: Record<string, string> = {
+      white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G',
+    };
+    const queriedColors = new Set<string>();
+    for (const [name, code] of Object.entries(colorNames)) {
+      if (query.toLowerCase().includes(name) || query.toLowerCase().includes(code)) {
+        queriedColors.add(code);
+      }
+    }
+    // Get deck color identity from cached cards for deck names
+    const deckNames = deckCards.map(d => d.name);
+    if (deckNames.length > 0) {
+      const ph = deckNames.map(() => '?').join(',');
+      const deckRows = await db.prepare(
+        `SELECT color_identity FROM cards_cache WHERE name IN (${ph}) LIMIT 200`
+      ).bind(...deckNames).all<{ color_identity: string }>();
+      const deckColors = new Set<string>(['C']); // colorless always allowed
+      for (const r of (deckRows.results ?? [])) {
+        try {
+          const ci = JSON.parse(r.color_identity) as string[];
+          ci.forEach(c => deckColors.add(c));
+        } catch { /* ignore */ }
+      }
+      queriedColors.forEach(c => deckColors.add(c));
+      colorFilter = deckColors;
+    }
+  }
+
+  // Build placeholders for set codes
+  const setPh = setCodes.map(() => '?').join(',');
+  let sql = `
+    SELECT id, name, mana_cost, type_line, oracle_text, color_identity, legalities
+    FROM cards_cache
+    WHERE set_code IN (${setPh})
+  `;
+  const bindings: (string | number)[] = [...setCodes];
+
+  if (format && format !== 'any') {
+    // legalities is JSON; filter via LIKE for performance (not exact, but fast enough)
+    sql += ` AND legalities LIKE ?`;
+    bindings.push(`%"${format}":"legal"%`);
+  }
+
+  const rows = await db.prepare(sql).bind(...bindings).all<{
+    id: string; name: string; mana_cost: string; type_line: string;
+    oracle_text: string; color_identity: string; legalities: string;
+  }>();
+
+  let candidates = rows.results ?? [];
+
+  // Filter by color identity if we have one
+  if (colorFilter !== null) {
+    const cf = colorFilter;
+    candidates = candidates.filter(r => {
+      try {
+        const ci = JSON.parse(r.color_identity) as string[];
+        return ci.every(c => cf.has(c));
+      } catch { return true; }
+    });
+  }
+
+  // Cap at 300 — rank by keyword overlap if above cap
+  if (candidates.length > 300) {
+    const qWords = new Set(query.toLowerCase().split(/\W+/).filter(w => w.length > 2));
+    candidates = candidates
+      .map(r => {
+        const text = `${r.type_line ?? ''} ${r.oracle_text ?? ''}`.toLowerCase();
+        let score = 0;
+        qWords.forEach(w => { if (text.includes(w)) score++; });
+        return { r, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 300)
+      .map(({ r }) => r);
+  }
+
+  if (candidates.length === 0) return '';
+
+  const lines = candidates.map(r =>
+    `${r.name} ${r.mana_cost ?? ''} — ${r.type_line ?? ''}`
+  );
+  return `\nRecent cards you may not know (from sets released after your training cutoff):\n${lines.join('\n')}\n`;
+}
 
 app.post('/api/ai/search', async (c) => {
   if (!c.env.GATEWAY_TOKEN) {
@@ -414,18 +551,85 @@ app.post('/api/ai/search', async (c) => {
   }
 
   // 5. Parse request
-  const body = await c.req.json() as { query?: unknown };
+  const body = await c.req.json() as {
+    query?: unknown;
+    deck?: unknown;
+    format?: unknown;
+  };
   const query = String(body.query ?? '').trim().slice(0, 500);
   if (!query) {
     return c.json({ error: 'query is required' }, 400);
   }
 
-  // 6. Call Claude via gateway
+  // Validate deck entries
+  const rawDeck = Array.isArray(body.deck) ? body.deck : [];
+  const deck: DeckCard[] = rawDeck
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({ name: String(e.name ?? '').slice(0, 100), count: Math.max(1, parseInt(String(e.count ?? '1'), 10) || 1) }))
+    .filter(e => e.name)
+    .slice(0, 250);
+
+  const format = String(body.format ?? '').trim().toLowerCase().slice(0, 20);
+
+  // 6. Build candidate injection for UNKNOWN sets
+  const candidateBlock = await buildCandidateBlock(c.env.DB, query, deck, format);
+
+  // 7. Build system prompt and user message
+  const systemPrompt =
+    'You are a Magic: The Gathering deck-building expert. ' +
+    'The user describes cards they want to find. Recommend up to 20 real MTG cards that fit. ' +
+    'Use exact Oracle card names. Only recommend cards that exist. ' +
+    'Respect the requested format legality. ' +
+    'Each card must have a brief (1-2 sentence) reasoning why it fits.';
+
+  let userMessage = query;
+  if (deck.length > 0) {
+    const deckSummary = deck.slice(0, 60).map(e => `${e.count}x ${e.name}`).join(', ');
+    userMessage += `\n\nCurrent deck: ${deckSummary}`;
+  }
+  if (format) {
+    userMessage += `\n\nFormat: ${format}`;
+  }
+  if (candidateBlock) {
+    userMessage += candidateBlock;
+  }
+
+  // 8. Call Claude via gateway with tool_use for structured output
+  const recommendTool = {
+    name: 'recommend_cards',
+    description: 'Return card recommendations with an overall reasoning and per-card reasoning.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        reasoning: {
+          type: 'string' as const,
+          description: 'Overall reasoning for the recommendations (2-4 sentences).',
+        },
+        cards: {
+          type: 'array' as const,
+          description: 'Up to 20 recommended cards.',
+          items: {
+            type: 'object' as const,
+            properties: {
+              name: { type: 'string' as const, description: 'Exact Oracle card name.' },
+              reasoning: { type: 'string' as const, description: '1-2 sentence explanation.' },
+            },
+            required: ['name', 'reasoning'],
+          },
+          maxItems: 20,
+        },
+      },
+      required: ['reasoning', 'cards'],
+    },
+  };
+
   const aiPayload = {
-    model: 'claude-opus-5-5',
-    max_tokens: 300,
-    system: 'You translate natural-language Magic: The Gathering card descriptions into Scryfall search syntax. Reply ONLY with valid JSON: {"scryfall_query":"...","explanation":"..."}. Keep explanation under 60 words.',
-    messages: [{ role: 'user', content: query }],
+    model: AI_MODEL,
+    max_tokens: 2000,
+    system: systemPrompt,
+    tools: [recommendTool],
+    tool_choice: { type: 'tool', name: 'recommend_cards' },
+    messages: [{ role: 'user', content: userMessage }],
   };
 
   let gatewayRes: Response;
@@ -451,7 +655,12 @@ app.post('/api/ai/search', async (c) => {
   }
 
   let aiBody: {
-    content?: Array<{ type: string; text?: string }>;
+    content?: Array<{
+      type: string;
+      id?: string;
+      name?: string;
+      input?: unknown;
+    }>;
     usage?: {
       input_tokens?: number;
       output_tokens?: number;
@@ -465,27 +674,31 @@ app.post('/api/ai/search', async (c) => {
     return c.json({ error: 'AI response was malformed.' }, 502);
   }
 
-  // 7. Extract text content
-  const textBlock = aiBody.content?.find(b => b.type === 'text');
-  const rawText = textBlock?.text ?? '';
-  let scryfall_query = '';
-  let explanation = '';
-  try {
-    // The model might wrap in markdown code fences
-    const jsonStr = rawText.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const parsed = JSON.parse(jsonStr) as { scryfall_query?: string; explanation?: string };
-    scryfall_query = String(parsed.scryfall_query ?? '').trim();
-    explanation    = String(parsed.explanation    ?? '').trim();
-  } catch {
-    // Fallback: use raw text as explanation
-    explanation = rawText.slice(0, 200);
+  // 9. Extract tool_use result
+  const toolBlock = aiBody.content?.find(b => b.type === 'tool_use' && b.name === 'recommend_cards');
+  if (!toolBlock?.input) {
+    return c.json({ error: 'AI could not generate recommendations. Try rephrasing.' }, 422);
   }
 
-  if (!scryfall_query) {
-    return c.json({ error: 'AI could not translate that query. Try rephrasing.' }, 422);
+  const toolInput = toolBlock.input as { reasoning?: unknown; cards?: unknown };
+  const reasoning = String(toolInput.reasoning ?? '').trim();
+  const rawCards = Array.isArray(toolInput.cards) ? toolInput.cards : [];
+  const cards = rawCards
+    .filter((e): e is { name: unknown; reasoning: unknown } =>
+      e && typeof e === 'object' && 'name' in e && 'reasoning' in e
+    )
+    .map(e => ({
+      name: String(e.name ?? '').trim(),
+      reasoning: String(e.reasoning ?? '').trim(),
+    }))
+    .filter(e => e.name && e.reasoning)
+    .slice(0, 20);
+
+  if (cards.length === 0) {
+    return c.json({ error: 'AI could not find matching cards. Try rephrasing.' }, 422);
   }
 
-  // 8. Compute cost and update usage
+  // 10. Compute cost and update usage
   const usage = aiBody.usage ?? {};
   const costUsd = computeCostUsd({
     input_tokens: usage.input_tokens ?? 0,
@@ -493,7 +706,7 @@ app.post('/api/ai/search', async (c) => {
     cache_creation_input_tokens: usage.cache_creation_input_tokens ?? 0,
     cache_read_input_tokens: usage.cache_read_input_tokens ?? 0,
   });
-  const now = Date.now();
+  const nowMs = Date.now();
 
   // Update per-user monthly usage (upsert)
   await c.env.DB.prepare(`
@@ -515,7 +728,7 @@ app.post('/api/ai/search', async (c) => {
     usage.output_tokens ?? 0,
     usage.cache_creation_input_tokens ?? 0,
     usage.cache_read_input_tokens ?? 0,
-    costUsd, now,
+    costUsd, nowMs,
   ).run();
 
   // Update global daily cap in KV (best-effort)
@@ -528,8 +741,8 @@ app.post('/api/ai/search', async (c) => {
   ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
 
   return c.json({
-    scryfall_query,
-    explanation,
+    reasoning,
+    cards,
     usage: {
       cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
@@ -871,4 +1084,217 @@ app.onError((e, c) => {
   return c.json({ error: 'internal error' }, 500);
 });
 
-export default app;
+// ── Cron: daily card cache sync + per-set model probe ─────────────────────────
+
+/**
+ * Sync card rows from Scryfall for sets not yet cached.
+ * Runs at most MAX_SETS_PER_CRON sets per invocation to stay within 30s.
+ */
+async function runCardCacheSync(db: D1Database): Promise<void> {
+  // 1. Fetch Scryfall /sets
+  const setsRes = await scryfallFetch(`${SCRYFALL_BASE}/sets`);
+  if (!setsRes.ok) {
+    console.error('[cron] Scryfall /sets failed:', setsRes.status);
+    return;
+  }
+  const setsBody = await setsRes.json() as {
+    data: Array<{
+      code: string; set_type: string; name: string;
+      released_at: string; card_count: number;
+    }>;
+  };
+
+  // 2. Filter to cacheable set types
+  const eligible = setsBody.data.filter(s => CACHEABLE_SET_TYPES.has(s.set_type));
+
+  // 3. Find which sets already have cards in cache
+  const setCodes = eligible.map(s => s.code);
+  const ph = setCodes.map(() => '?').join(',');
+  const cached = await db.prepare(
+    `SELECT DISTINCT set_code FROM cards_cache WHERE set_code IN (${ph})`
+  ).bind(...setCodes).all<{ set_code: string }>();
+  const cachedCodes = new Set((cached.results ?? []).map(r => r.set_code));
+
+  // 4. Process up to MAX_SETS_PER_CRON uncached sets (newest first)
+  const toSync = eligible
+    .filter(s => !cachedCodes.has(s.code))
+    .sort((a, b) => b.released_at.localeCompare(a.released_at))
+    .slice(0, MAX_SETS_PER_CRON);
+
+  for (const set of toSync) {
+    console.log(`[cron] syncing set ${set.code} (${set.name})`);
+    let url: string | null = `${SCRYFALL_BASE}/cards/search?q=e:${set.code}&unique=cards&order=name`;
+    let page = 0;
+
+    while (url) {
+      await sleep(SCRYFALL_DELAY_MS);
+      const res = await scryfallFetch(url);
+      if (!res.ok) {
+        console.error(`[cron] Scryfall search failed for ${set.code}: ${res.status}`);
+        break;
+      }
+      const body = await res.json() as {
+        data: Array<{
+          id: string; name: string; mana_cost?: string; type_line?: string;
+          oracle_text?: string; colors?: string[]; color_identity?: string[];
+          legalities?: Record<string, string>; set: string; released_at: string;
+        }>;
+        has_more: boolean;
+        next_page?: string;
+      };
+
+      // Batch insert cards
+      for (const card of body.data) {
+        await db.prepare(`
+          INSERT OR IGNORE INTO cards_cache
+            (id, name, mana_cost, type_line, oracle_text, colors,
+             color_identity, legalities, set_code, released_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          card.id,
+          card.name,
+          card.mana_cost ?? null,
+          card.type_line ?? null,
+          card.oracle_text ?? null,
+          JSON.stringify(card.colors ?? []),
+          JSON.stringify(card.color_identity ?? []),
+          JSON.stringify(card.legalities ?? {}),
+          set.code,
+          set.released_at,
+        ).run();
+      }
+
+      page++;
+      url = body.has_more ? (body.next_page ?? null) : null;
+    }
+
+    console.log(`[cron] synced set ${set.code} (${page} pages)`);
+  }
+}
+
+/**
+ * Run per-set knowledge probes for the current model.
+ * For each set not yet probed, ask the model to list 15 cards;
+ * score against cards_cache. Mark KNOWN (>=0.80) or UNKNOWN.
+ * Stop after 3 consecutive KNOWN sets.
+ */
+async function runSetProbes(db: D1Database, gatewayToken: string): Promise<void> {
+  // Get all cached set codes ordered newest-first
+  const setsRes = await db.prepare(
+    `SELECT DISTINCT set_code FROM cards_cache ORDER BY rowid DESC`
+  ).all<{ set_code: string }>();
+  const setCodes = (setsRes.results ?? []).map(r => r.set_code);
+  if (setCodes.length === 0) return;
+
+  // Find already-probed set codes for this model
+  const probed = await db.prepare(
+    `SELECT set_code FROM set_model_probes WHERE model_id = ?`
+  ).bind(AI_MODEL).all<{ set_code: string }>();
+  const probedCodes = new Set((probed.results ?? []).map(r => r.set_code));
+
+  let consecutive_known = 0;
+  for (const setCode of setCodes) {
+    if (probedCodes.has(setCode)) {
+      // Check if it was KNOWN — count toward stop threshold
+      const p = await db.prepare(
+        `SELECT status FROM set_model_probes WHERE model_id = ? AND set_code = ?`
+      ).bind(AI_MODEL, setCode).first<{ status: string }>();
+      if (p?.status === 'KNOWN') {
+        consecutive_known++;
+        if (consecutive_known >= 3) break;
+      } else {
+        consecutive_known = 0;
+      }
+      continue;
+    }
+
+    // Probe: ask model to list 15 cards from this set
+    const probePayload = {
+      model: AI_MODEL,
+      max_tokens: 400,
+      messages: [{
+        role: 'user',
+        content: `List exactly 15 cards from the Magic: The Gathering set with code "${setCode}". For each card give its exact Oracle name and mana cost. Reply as JSON: {"cards":[{"name":"...","mana_cost":"..."},...]}`,
+      }],
+    };
+
+    let score = 0;
+    try {
+      const r = await fetch(`https://gateway.reflecttech.ai/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${gatewayToken}`,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(probePayload),
+      });
+      if (r.ok) {
+        const body = await r.json() as { content?: Array<{ type: string; text?: string }> };
+        const textBlock = body.content?.find(b => b.type === 'text');
+        const raw = textBlock?.text ?? '';
+        const jsonStr = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
+        const parsed = JSON.parse(jsonStr) as { cards?: Array<{ name: string }> };
+        const probeCards = (parsed.cards ?? []).map(c => c.name.trim().toLowerCase());
+
+        // Count how many match names in cache
+        if (probeCards.length > 0) {
+          let matches = 0;
+          for (const name of probeCards) {
+            const hit = await db.prepare(
+              `SELECT 1 FROM cards_cache WHERE set_code = ? AND LOWER(name) = ? LIMIT 1`
+            ).bind(setCode, name).first();
+            if (hit) matches++;
+          }
+          score = matches / probeCards.length;
+        }
+      }
+    } catch (err) {
+      console.error(`[cron] probe error for ${setCode}:`, err);
+    }
+
+    const status = score >= 0.80 ? 'KNOWN' : 'UNKNOWN';
+    await db.prepare(`
+      INSERT OR REPLACE INTO set_model_probes (model_id, set_code, score, status, probed_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(AI_MODEL, setCode, score, status, Date.now()).run();
+
+    console.log(`[cron] probe ${setCode}: score=${score.toFixed(2)} status=${status}`);
+
+    if (status === 'KNOWN') {
+      consecutive_known++;
+      if (consecutive_known >= 3) break;
+    } else {
+      consecutive_known = 0;
+    }
+
+    await sleep(500); // pace between probe calls
+  }
+}
+
+// ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
+
+export default {
+  fetch: app.fetch,
+
+  async scheduled(
+    _event: ScheduledEvent,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    console.log('[cron] starting daily card cache sync + probe');
+    try {
+      await runCardCacheSync(env.DB);
+    } catch (err) {
+      console.error('[cron] card cache sync failed:', err);
+    }
+    if (env.GATEWAY_TOKEN) {
+      try {
+        await runSetProbes(env.DB, env.GATEWAY_TOKEN);
+      } catch (err) {
+        console.error('[cron] set probe failed:', err);
+      }
+    }
+    console.log('[cron] done');
+  },
+};
