@@ -13,7 +13,7 @@
 
 import { betterAuth } from 'better-auth';
 import { username, bearer } from 'better-auth/plugins';
-import { Kysely } from 'kysely';
+import { CamelCasePlugin, Kysely } from 'kysely';
 import { D1Dialect } from 'kysely-d1';
 
 export type Env = {
@@ -33,7 +33,13 @@ export function makeAuth(env: Env) {
   return betterAuth({
     database: {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      db: new Kysely<any>({ dialect: new D1Dialect({ database: env.DB }) }),
+      db: new Kysely<any>({
+        dialect: new D1Dialect({ database: env.DB }),
+        // D1 schema uses snake_case column names (email_verified, created_at,
+        // etc.). CamelCasePlugin maps better-auth's camelCase queries to the
+        // correct column names automatically.
+        plugins: [new CamelCasePlugin()],
+      }),
       type: 'sqlite' as const,
     },
     advanced: {
