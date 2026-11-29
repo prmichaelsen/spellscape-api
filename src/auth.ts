@@ -52,12 +52,16 @@ export function makeAuth(env: Env) {
       // third-party cookies from prmichaelsen.github.io → workers.dev).
       bearer(),
     ],
+    // Registration uses /sign-up/email with a synthetic .invalid address
+    // (e.g. username@users.spellscape.invalid — the .invalid TLD guarantees
+    // it is never deliverable). No verification emails are sent.
     // Passkey sign-in is handled by our custom /api/passkey/* routes.
     // After passkey verification we call better-auth's internal session
     // creation to issue a cookie, so the client uses one unified session
     // mechanism for both paths.
     emailAndPassword: {
-      enabled: false,
+      enabled: true,
+      requireEmailVerification: false,
     },
     // Cross-origin SPA on GitHub Pages — allow cookie access from
     // prmichaelsen.github.io even though the API is on workers.dev.
