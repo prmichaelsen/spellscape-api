@@ -9,8 +9,14 @@ database_name = "spellscape-db"
 database_id = "a19bcc6a-ed17-4e3b-b956-9f86ff9f3824"
 migrations_dir = "migrations"
 
+[[kv_namespaces]]
+binding = "AI_KV"
+id = "b045a038011a4ebabfb704eb1ed8a269"
+
 [vars]
 BETTER_AUTH_URL = "https://spellscape-api.michaelsenpatrick.workers.dev"
 # Non-secret config; set via `wrangler secret put`:
 #   BETTER_AUTH_SECRET
 #   WEBAUTHN_RPID (default: prmichaelsen.github.io)
+#   GATEWAY_TOKEN   — spellscape-poc token for gateway.reflecttech.ai
+#   ADMIN_SECRET    — bearer token for /api/admin/* endpoints

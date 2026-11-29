@@ -17,7 +17,11 @@
 //   POST   /api/passkey/auth-options          → WebAuthn auth challenge
 //   POST   /api/passkey/authenticate          → verify passkey + session
 //
-//   POST   /api/ai/search                     → AI card search (key pending)
+//   POST   /api/ai/search                     → AI card search (allowlisted users)
+//   GET    /api/ai/usage                      → current user's AI usage this month
+//
+//   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
+//   POST   /api/admin/ai-allowlist            → add/remove username (ADMIN_SECRET)
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -33,6 +37,9 @@ import {
 
 type Env = AuthEnv & {
   WEBAUTHN_RPID?: string;
+  GATEWAY_TOKEN?: string;
+  ADMIN_SECRET?: string;
+  AI_KV: KVNamespace;
 };
 
 const ALLOWED_ORIGINS = [
@@ -40,6 +47,19 @@ const ALLOWED_ORIGINS = [
   'http://localhost:8742',
   'http://127.0.0.1:8742',
 ];
+
+const GATEWAY_BASE = 'https://gateway.reflecttech.ai';
+
+// ── AI pricing (Claude Opus 5.5 list prices per originator directive) ─────────
+// input $4/M, output $20/M, cache_creation $5/M, cache_read $0.20/M
+const PRICE_INPUT_PER_M          = 4.00;
+const PRICE_OUTPUT_PER_M         = 20.00;
+const PRICE_CACHE_CREATION_PER_M = 5.00;
+const PRICE_CACHE_READ_PER_M     = 0.20;
+
+// ── Caps ──────────────────────────────────────────────────────────────────────
+const MONTHLY_LIMIT_USD = 1.00;   // per user per month
+const DAILY_GLOBAL_USD  = 3.00;   // across all users per day
 
 // ── App ───────────────────────────────────────────────────────────────────────
 
@@ -87,6 +107,33 @@ function genUuid(): string {
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+
+/** Returns 'YYYY-MM' for the current UTC month. */
+function currentMonth(): string {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** Returns 'YYYY-MM-DD' for the current UTC date. */
+function currentDate(): string {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+/** Compute cost in USD from token counts. */
+function computeCostUsd(usage: {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+}): number {
+  return (
+    (usage.input_tokens                   * PRICE_INPUT_PER_M          / 1_000_000) +
+    (usage.output_tokens                  * PRICE_OUTPUT_PER_M         / 1_000_000) +
+    ((usage.cache_creation_input_tokens ?? 0) * PRICE_CACHE_CREATION_PER_M / 1_000_000) +
+    ((usage.cache_read_input_tokens      ?? 0) * PRICE_CACHE_READ_PER_M     / 1_000_000)
+  );
 }
 
 // ── better-auth handler ───────────────────────────────────────────────────────
@@ -169,13 +216,251 @@ app.post('/api/passkey/authenticate', async (c) => {
   );
 });
 
-// ── AI search (coming soon until anthropic.api_key is wired) ─────────────────
+// ── AI search ─────────────────────────────────────────────────────────────────
 
 app.post('/api/ai/search', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Require auth
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI search' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) {
+    return c.json({ error: 'account has no username' }, 400);
+  }
+
+  // 2. Check allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI search is coming soon for your account.' }, 403);
+  }
+
+  // 3. Check global daily cap (KV)
+  const dayKey = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({
+      error: 'AI search is temporarily unavailable — daily limit reached. Try again tomorrow.',
+    }, 429);
+  }
+
+  // 4. Check per-user monthly cap
+  const month = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
+  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({
+      error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.`,
+    }, 429);
+  }
+
+  // 5. Parse request
+  const body = await c.req.json() as { query?: unknown };
+  const query = String(body.query ?? '').trim().slice(0, 500);
+  if (!query) {
+    return c.json({ error: 'query is required' }, 400);
+  }
+
+  // 6. Call Claude via gateway
+  const aiPayload = {
+    model: 'claude-opus-5-5',
+    max_tokens: 300,
+    system: 'You translate natural-language Magic: The Gathering card descriptions into Scryfall search syntax. Reply ONLY with valid JSON: {"scryfall_query":"...","explanation":"..."}. Keep explanation under 60 words.',
+    messages: [{ role: 'user', content: query }],
+  };
+
+  let gatewayRes: Response;
+  try {
+    gatewayRes = await fetch(`${GATEWAY_BASE}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${c.env.GATEWAY_TOKEN}`,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(aiPayload),
+    });
+  } catch (err) {
+    console.error('[AI] gateway fetch failed:', err);
+    return c.json({ error: 'AI is temporarily unavailable.' }, 502);
+  }
+
+  if (!gatewayRes.ok) {
+    const errText = await gatewayRes.text().catch(() => '');
+    console.error('[AI] gateway error', gatewayRes.status, errText);
+    return c.json({ error: 'AI is temporarily unavailable. Please try again later.' }, 502);
+  }
+
+  let aiBody: {
+    content?: Array<{ type: string; text?: string }>;
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
+  };
+  try {
+    aiBody = await gatewayRes.json();
+  } catch {
+    return c.json({ error: 'AI response was malformed.' }, 502);
+  }
+
+  // 7. Extract text content
+  const textBlock = aiBody.content?.find(b => b.type === 'text');
+  const rawText = textBlock?.text ?? '';
+  let scryfall_query = '';
+  let explanation = '';
+  try {
+    // The model might wrap in markdown code fences
+    const jsonStr = rawText.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
+    const parsed = JSON.parse(jsonStr) as { scryfall_query?: string; explanation?: string };
+    scryfall_query = String(parsed.scryfall_query ?? '').trim();
+    explanation    = String(parsed.explanation    ?? '').trim();
+  } catch {
+    // Fallback: use raw text as explanation
+    explanation = rawText.slice(0, 200);
+  }
+
+  if (!scryfall_query) {
+    return c.json({ error: 'AI could not translate that query. Try rephrasing.' }, 422);
+  }
+
+  // 8. Compute cost and update usage
+  const usage = aiBody.usage ?? {};
+  const costUsd = computeCostUsd({
+    input_tokens: usage.input_tokens ?? 0,
+    output_tokens: usage.output_tokens ?? 0,
+    cache_creation_input_tokens: usage.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens: usage.cache_read_input_tokens ?? 0,
+  });
+  const now = Date.now();
+
+  // Update per-user monthly usage (upsert)
+  await c.env.DB.prepare(`
+    INSERT INTO ai_usage (username, month, input_tokens, output_tokens,
+      cache_creation_input_tokens, cache_read_input_tokens,
+      cost_usd, request_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(username, month) DO UPDATE SET
+      input_tokens                = input_tokens + excluded.input_tokens,
+      output_tokens               = output_tokens + excluded.output_tokens,
+      cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
+      cache_read_input_tokens     = cache_read_input_tokens + excluded.cache_read_input_tokens,
+      cost_usd                    = cost_usd + excluded.cost_usd,
+      request_count               = request_count + 1,
+      updated_at                  = excluded.updated_at
+  `).bind(
+    username, month,
+    usage.input_tokens ?? 0,
+    usage.output_tokens ?? 0,
+    usage.cache_creation_input_tokens ?? 0,
+    usage.cache_read_input_tokens ?? 0,
+    costUsd, now,
+  ).run();
+
+  // Update global daily cap in KV (best-effort)
+  const newDayTotal = dayTotal + costUsd;
+  await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+
+  // Fetch updated monthly usage for the response
+  const updatedUsage = await c.env.DB.prepare(
+    `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
+
   return c.json({
-    coming_soon: true,
-    message: 'AI search is coming soon.',
-  }, 503);
+    scryfall_query,
+    explanation,
+    usage: {
+      cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
+      cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
+      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      requests_this_month:   updatedUsage?.request_count ?? 1,
+    },
+  });
+});
+
+// ── AI usage (current user) ───────────────────────────────────────────────────
+
+app.get('/api/ai/usage', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'not authenticated' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) {
+    return c.json({ error: 'account has no username' }, 400);
+  }
+
+  const month = currentMonth();
+  const row = await c.env.DB.prepare(
+    `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
+
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+
+  return c.json({
+    username,
+    month,
+    cost_usd_this_month: Math.round((row?.cost_usd ?? 0) * 1_000_000) / 1_000_000,
+    monthly_limit_usd:   MONTHLY_LIMIT_USD,
+    requests_this_month: row?.request_count ?? 0,
+    ai_enabled:          !!allowed,
+  });
+});
+
+// ── Admin: allowlist management ───────────────────────────────────────────────
+
+function requireAdmin(env: Env, req: Request): boolean {
+  if (!env.ADMIN_SECRET) return false;
+  const auth = req.headers.get('Authorization') ?? '';
+  return auth === `Bearer ${env.ADMIN_SECRET}`;
+}
+
+app.get('/api/admin/ai-allowlist', async (c) => {
+  if (!requireAdmin(c.env, c.req.raw)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  const rows = await c.env.DB.prepare(
+    `SELECT username, added_at FROM ai_allowlist ORDER BY added_at DESC`
+  ).all<{ username: string; added_at: number }>();
+  return c.json({ allowlist: rows.results });
+});
+
+app.post('/api/admin/ai-allowlist', async (c) => {
+  if (!requireAdmin(c.env, c.req.raw)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  const body = await c.req.json() as { username?: unknown; action?: unknown };
+  const username = String(body.username ?? '').trim().toLowerCase();
+  const action   = String(body.action   ?? 'add').trim();
+  if (!username) return c.json({ error: 'username required' }, 400);
+  if (action !== 'add' && action !== 'remove') {
+    return c.json({ error: 'action must be "add" or "remove"' }, 400);
+  }
+
+  if (action === 'add') {
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO ai_allowlist (username, added_at) VALUES (?, ?)`
+    ).bind(username, Date.now()).run();
+    return c.json({ ok: true, action: 'added', username });
+  } else {
+    await c.env.DB.prepare(
+      `DELETE FROM ai_allowlist WHERE username = ?`
+    ).bind(username).run();
+    return c.json({ ok: true, action: 'removed', username });
+  }
 });
 
 // ── Existing anonymous device / deck / collection routes ──────────────────────
