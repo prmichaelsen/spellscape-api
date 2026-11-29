@@ -124,7 +124,9 @@ export async function handleRegisterOptions(
     authenticatorSelection: {
       residentKey: 'required',
       userVerification: 'required',
-      authenticatorAttachment: 'platform',
+      // No authenticatorAttachment restriction: lets Windows show "Use a
+      // phone or tablet" (QR cross-device) in addition to Windows Hello,
+      // and lets iOS users add a passkey from a Windows laptop via QR scan.
     },
   });
 
@@ -272,10 +274,11 @@ export async function handleAuthenticate(
     return Response.json({ error: 'not verified' }, { status: 401 });
   }
 
-  // Update counter
+  // Update counter and last_used
+  const usedAt = Date.now();
   await db.prepare(
-    `UPDATE passkeys SET counter = ? WHERE id = ?`
-  ).bind(verification.authenticationInfo.newCounter, passkeyRow.id).run();
+    `UPDATE passkeys SET counter = ?, last_used = ? WHERE id = ?`
+  ).bind(verification.authenticationInfo.newCounter, usedAt, passkeyRow.id).run();
 
   return { userId: passkeyRow.user_id };
 }

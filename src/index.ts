@@ -16,6 +16,9 @@
 //   POST   /api/passkey/register              → verify + store passkey
 //   POST   /api/passkey/auth-options          → WebAuthn auth challenge
 //   POST   /api/passkey/authenticate          → verify passkey + session
+//   GET    /api/passkey/list                  → list user's passkeys
+//   DELETE /api/passkey/:id                   → remove a passkey
+//   POST   /api/migration/device-to-account   → migrate anon device data
 //
 //   POST   /api/ai/search                     → AI card search (allowlisted users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
@@ -217,6 +220,151 @@ app.post('/api/passkey/authenticate', async (c) => {
     200,
     { 'Set-Cookie': cookieValue },
   );
+});
+
+// ── Passkey list + remove ─────────────────────────────────────────────────────
+
+// List passkeys for the signed-in user (name, device_type, created_at, last_used)
+app.get('/api/passkey/list', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const rows = await c.env.DB.prepare(
+    `SELECT id, name, device_type, backed_up, created_at, last_used
+     FROM passkeys WHERE user_id = ? ORDER BY created_at ASC`
+  ).bind(session.user.id).all<{
+    id: string;
+    name: string | null;
+    device_type: string | null;
+    backed_up: number;
+    created_at: number;
+    last_used: number | null;
+  }>();
+
+  return c.json({ passkeys: rows.results ?? [] });
+});
+
+// Remove a passkey. Guard: cannot remove the last sign-in method.
+app.delete('/api/passkey/:id', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const credId = c.req.param('id');
+  if (!credId) return c.json({ error: 'missing id' }, 400);
+
+  // Verify this passkey belongs to the user
+  const row = await c.env.DB.prepare(
+    `SELECT id FROM passkeys WHERE id = ? AND user_id = ?`
+  ).bind(credId, session.user.id).first<{ id: string }>();
+  if (!row) return c.json({ error: 'passkey not found' }, 404);
+
+  // Guard: if this is the last passkey, check there's a password
+  const count = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ?`
+  ).bind(session.user.id).first<{ n: number }>();
+  if ((count?.n ?? 0) <= 1) {
+    // Check if user has a password (better-auth stores it in the account table)
+    const hasPassword = await c.env.DB.prepare(
+      `SELECT 1 FROM account WHERE user_id = ? AND provider_id = 'credential'`
+    ).bind(session.user.id).first();
+    if (!hasPassword) {
+      return c.json({
+        error: 'Cannot remove your only passkey with no password set. Add a password first.',
+      }, 400);
+    }
+  }
+
+  await c.env.DB.prepare(
+    `DELETE FROM passkeys WHERE id = ? AND user_id = ?`
+  ).bind(credId, session.user.id).run();
+
+  return c.json({ ok: true });
+});
+
+// ── Anonymous device migration ────────────────────────────────────────────────
+
+// Migrate anonymous device data (decks + collection) into the signed-in account.
+// Idempotent: once a device_id is marked migrated, subsequent calls are no-ops.
+app.post('/api/migration/device-to-account', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const body = await c.req.json().catch(() => ({})) as { device_id?: unknown };
+  const deviceId = body.device_id;
+  if (!isValidDeviceId(deviceId)) return c.json({ error: 'invalid device_id' }, 400);
+
+  // Already migrated?
+  const already = await c.env.DB.prepare(
+    `SELECT device_id FROM device_migrations WHERE device_id = ?`
+  ).bind(deviceId).first();
+  if (already) return c.json({ ok: true, decks_moved: 0, cards_moved: 0, already: true });
+
+  const userId = session.user.id;
+  const now    = Date.now();
+
+  // Resolve device: follow linked_to chain (old pairing)
+  const device = await c.env.DB.prepare(
+    `SELECT linked_to FROM devices WHERE id = ?`
+  ).bind(deviceId).first<{ linked_to: string | null }>();
+  if (!device) {
+    // No device row — nothing to migrate; mark it so we don't retry
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO device_migrations
+         (device_id, user_id, migrated_at, decks_moved, cards_moved)
+       VALUES (?, ?, ?, 0, 0)`
+    ).bind(deviceId, userId, now).run();
+    return c.json({ ok: true, decks_moved: 0, cards_moved: 0 });
+  }
+  const resolvedId = device.linked_to ?? deviceId;
+
+  // ── Migrate decks ──────────────────────────────────────────────────────────
+  // Load existing account deck names (to detect collisions)
+  const existingDecks = await c.env.DB.prepare(
+    `SELECT name FROM decks WHERE device_id = ?`
+  ).bind(userId).all<{ name: string }>();
+  const existingNames = new Set((existingDecks.results ?? []).map(r => r.name));
+
+  const deviceDecks = await c.env.DB.prepare(
+    `SELECT id, name, text, created_at, updated_at FROM decks WHERE device_id = ?`
+  ).bind(resolvedId).all<{
+    id: string; name: string; text: string; created_at: number; updated_at: number;
+  }>();
+
+  let decksMoved = 0;
+  for (const deck of (deviceDecks.results ?? [])) {
+    let name = deck.name;
+    if (existingNames.has(name)) name = `${name} (this device)`;
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO decks (id, device_id, name, text, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(deck.id, userId, name, deck.text, deck.created_at, deck.updated_at).run();
+    decksMoved++;
+  }
+
+  // ── Migrate collection ─────────────────────────────────────────────────────
+  const deviceCards = await c.env.DB.prepare(
+    `SELECT card_name FROM cards_owned WHERE device_id = ?`
+  ).bind(resolvedId).all<{ card_name: string }>();
+
+  let cardsMoved = 0;
+  for (const card of (deviceCards.results ?? [])) {
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO cards_owned (device_id, card_name, created_at) VALUES (?, ?, ?)`
+    ).bind(userId, card.card_name, now).run();
+    cardsMoved++;
+  }
+
+  // Mark migrated
+  await c.env.DB.prepare(
+    `INSERT OR REPLACE INTO device_migrations
+       (device_id, user_id, migrated_at, decks_moved, cards_moved)
+     VALUES (?, ?, ?, ?, ?)`
+  ).bind(deviceId, userId, now, decksMoved, cardsMoved).run();
+
+  return c.json({ ok: true, decks_moved: decksMoved, cards_moved: cardsMoved });
 });
 
 // ── AI search ─────────────────────────────────────────────────────────────────
