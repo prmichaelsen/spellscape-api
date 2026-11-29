@@ -12,7 +12,7 @@
 //     on PRAGMA calls from Kysely introspector.
 
 import { betterAuth } from 'better-auth';
-import { username } from 'better-auth/plugins';
+import { username, bearer } from 'better-auth/plugins';
 import { Kysely } from 'kysely';
 import { D1Dialect } from 'kysely-d1';
 
@@ -47,6 +47,10 @@ export function makeAuth(env: Env) {
       // username plugin: register/sign-in with username + password.
       // No email required.
       username(),
+      // bearer plugin: accept Authorization: Bearer <token> in addition to
+      // cookies. Required for cross-origin SPA on iOS Safari (ITP blocks
+      // third-party cookies from prmichaelsen.github.io → workers.dev).
+      bearer(),
     ],
     // Passkey sign-in is handled by our custom /api/passkey/* routes.
     // After passkey verification we call better-auth's internal session

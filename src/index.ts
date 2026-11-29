@@ -208,9 +208,12 @@ app.post('/api/passkey/authenticate', async (c) => {
   ).bind(sessionId, expiresAt, sessionToken, now, now, userRow.id).run();
 
   // Return session token in a cookie matching better-auth's default name.
+  // Also return it in the response body so cross-origin SPA clients (iOS Safari)
+  // can store it in localStorage and send via Authorization: Bearer header,
+  // working around ITP third-party cookie blocking.
   const cookieValue = `better-auth.session_token=${sessionToken}; Path=/; HttpOnly; SameSite=None; Secure; Max-Age=${30*24*60*60}`;
   return c.json(
-    { ok: true, userId: userRow.id, name: userRow.name },
+    { ok: true, userId: userRow.id, name: userRow.name, token: sessionToken },
     200,
     { 'Set-Cookie': cookieValue },
   );
