@@ -614,6 +614,44 @@ app.post('/api/admin/ai-allowlist', async (c) => {
   }
 });
 
+// ── Meta decklists (public) ───────────────────────────────────────────────────
+
+// GET /api/meta/decklists
+// Returns the most recent Standard meta decklists stored by spellscape-meta.
+// Public endpoint — no auth required.
+// Query params:
+//   limit   — max decklists to return (default 30, max 100)
+//   offset  — pagination offset (default 0)
+app.get('/api/meta/decklists', async (c) => {
+  const limitRaw  = parseInt(c.req.query('limit')  ?? '30', 10);
+  const offsetRaw = parseInt(c.req.query('offset') ?? '0',  10);
+  const limit  = Math.min(isNaN(limitRaw)  ? 30 : limitRaw,  100);
+  const offset = isNaN(offsetRaw) ? 0 : Math.max(0, offsetRaw);
+
+  // Get the most recent snapshot id
+  const snap = await c.env.DB.prepare(
+    `SELECT id, source_url, fetched_at FROM meta_snapshots ORDER BY fetched_at DESC LIMIT 1`
+  ).first<{ id: string; source_url: string; fetched_at: number }>();
+
+  if (!snap) {
+    return c.json({ snapshot: null, decklists: [], total: 0 });
+  }
+
+  const rows = await c.env.DB.prepare(
+    `SELECT id, name, text FROM meta_decklists WHERE snapshot_id = ? ORDER BY rowid LIMIT ? OFFSET ?`
+  ).bind(snap.id, limit, offset).all<{ id: string; name: string; text: string }>();
+
+  const countRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) as n FROM meta_decklists WHERE snapshot_id = ?`
+  ).bind(snap.id).first<{ n: number }>();
+
+  return c.json({
+    snapshot: { id: snap.id, source_url: snap.source_url, fetched_at: snap.fetched_at },
+    decklists: rows.results,
+    total: countRow?.n ?? 0,
+  });
+});
+
 // ── Existing anonymous device / deck / collection routes ──────────────────────
 
 app.post('/devices', async (c) => {
