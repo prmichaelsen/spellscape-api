@@ -202,6 +202,63 @@ function addTokens(a: AiUsageTokens, b: Partial<AiUsageTokens>): AiUsageTokens {
   };
 }
 
+/**
+ * Extract the front face of a multi-part card name.
+ * "Central Elevator // Promising Stairs" → "Central Elevator"
+ * "Lightning Bolt" → "Lightning Bolt"
+ */
+function frontFaceName(name: string): string {
+  const idx = name.indexOf(' // ');
+  return idx >= 0 ? name.slice(0, idx).trim() : name;
+}
+
+/**
+ * Look up legalities for a list of card names in the D1 card cache.
+ *
+ * Handles multi-part card names (Rooms, split, adventure, DFC):
+ * - Names WITH ' // ' are looked up by exact match (D1 stores full Oracle names).
+ * - Names WITHOUT ' // ' are also checked as the front face of a multi-part card
+ *   via LIKE 'name // %', in case the AI returned only the front face.
+ *
+ * Returns a Map: canonical D1 name → parsed legalities object.
+ * Also maps front faces to the same legalities so callers can resolve
+ * either form to the legality data.
+ */
+async function lookupCardLegalities(
+  db: D1Database,
+  names: string[],
+): Promise<Map<string, Record<string, string>>> {
+  if (!names.length) return new Map();
+
+  const ph = names.map(() => '?').join(',');
+  const frontFaceOnly = names.filter(n => !n.includes(' // '));
+  let sql = `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`;
+  const bindings: string[] = [...names];
+
+  if (frontFaceOnly.length > 0) {
+    const likeParts = frontFaceOnly.map(() => `name LIKE ?`).join(' OR ');
+    sql += ` OR (${likeParts})`;
+    bindings.push(...frontFaceOnly.map(n => `${n} // %`));
+  }
+
+  const rows = await db.prepare(sql).bind(...bindings)
+    .all<{ name: string; legalities: string }>();
+
+  const result = new Map<string, Record<string, string>>();
+  for (const row of (rows.results ?? [])) {
+    try {
+      const leg = JSON.parse(row.legalities) as Record<string, string>;
+      result.set(row.name, leg);
+      // Also index by front face so callers using front-face-only names get a hit
+      if (row.name.includes(' // ')) {
+        const front = row.name.split(' // ')[0].trim();
+        if (!result.has(front)) result.set(front, leg);
+      }
+    } catch { /* skip bad rows */ }
+  }
+  return result;
+}
+
 /** FNV-1a 32-bit hash, returned as 8-char hex. */
 function fnv1a32(s: string): string {
   let h = 2166136261;
@@ -559,16 +616,26 @@ async function buildCandidateBlock(
 
   // Build placeholders for set codes
   const setPh = setCodes.map(() => '?').join(',');
+  // Exclude cards whose oracle name already appears in a KNOWN set — these
+  // are reprints the model already knows (e.g. Innistrad Remastered,
+  // Pioneer Masters). The subquery is fast in SQLite/D1 against the indexed
+  // set_code + name columns.
   let sql = `
-    SELECT id, name, mana_cost, type_line, oracle_text, color_identity, legalities
-    FROM cards_cache
-    WHERE set_code IN (${setPh})
+    SELECT cc.id, cc.name, cc.mana_cost, cc.type_line, cc.oracle_text,
+           cc.color_identity, cc.legalities
+    FROM cards_cache cc
+    WHERE cc.set_code IN (${setPh})
+    AND cc.name NOT IN (
+      SELECT cc2.name FROM cards_cache cc2
+      INNER JOIN set_model_probes smp ON cc2.set_code = smp.set_code
+      WHERE smp.model_id = ? AND smp.status = 'KNOWN'
+    )
   `;
-  const bindings: (string | number)[] = [...setCodes];
+  const bindings: (string | number)[] = [...setCodes, AI_MODEL];
 
   if (format && format !== 'any') {
     // legalities is JSON; filter via LIKE for performance (not exact, but fast enough)
-    sql += ` AND legalities LIKE ?`;
+    sql += ` AND cc.legalities LIKE ?`;
     bindings.push(`%"${format}":"legal"%`);
   }
 
@@ -644,22 +711,18 @@ async function validateDeckRules(
     }
   }
 
-  // Format legality via D1 card cache (UNKNOWN-set cards; KNOWN-set cards are trusted).
+  // Format legality via D1 card cache.
+  // lookupCardLegalities handles multi-part card names (Rooms, split, adventure, DFC):
+  // names with ' // ' match by exact name; names without ' // ' also try front-face LIKE.
   if (format && format !== 'any') {
     const allNames = [...mainboard, ...sideboard].map(e => e.name);
     if (allNames.length) {
-      const ph = allNames.map(() => '?').join(',');
-      const rows = await db.prepare(
-        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
-      ).bind(...allNames).all<{ name: string; legalities: string }>();
-      for (const row of (rows.results ?? [])) {
-        try {
-          const leg = JSON.parse(row.legalities) as Record<string, string>;
-          const status = leg[format];
-          if (status && status !== 'legal') {
-            problems.push(`${row.name} is not legal in ${format}.`);
-          }
-        } catch { /* skip */ }
+      const legMap = await lookupCardLegalities(db, allNames);
+      for (const [name, leg] of legMap) {
+        const status = leg[format];
+        if (status && status !== 'legal') {
+          problems.push(`${name} is not legal in ${format}.`);
+        }
       }
     }
   }
@@ -1233,41 +1296,38 @@ app.post('/api/ai/generate-deck', async (c) => {
     }
   }
 
-  // Drop format-illegal cards (from D1 known-illegal set)
+  // Drop format-illegal cards (from D1 known-illegal set).
+  // Uses lookupCardLegalities which handles multi-part card names (Rooms, split,
+  // adventure, DFC) — both exact name and front-face LIKE lookup.
   if (format && format !== 'any') {
-    const allNames = mainboard.map(e => e.name);
-    if (allNames.length) {
-      const ph = allNames.map(() => '?').join(',');
-      const rows = await c.env.DB.prepare(
-        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
-      ).bind(...allNames).all<{ name: string; legalities: string }>();
+    const mainNames = mainboard.map(e => e.name);
+    if (mainNames.length) {
+      const legMap = await lookupCardLegalities(c.env.DB, mainNames);
       const illegalNames = new Set<string>();
-      for (const row of (rows.results ?? [])) {
-        try {
-          const leg = JSON.parse(row.legalities) as Record<string, string>;
-          if (leg[format] && leg[format] !== 'legal') illegalNames.add(row.name);
-        } catch { /* skip */ }
+      for (const [name, leg] of legMap) {
+        if (leg[format] && leg[format] !== 'legal') illegalNames.add(name);
       }
       if (illegalNames.size > 0) {
         changes.push(`Dropped illegal cards: ${[...illegalNames].join(', ')}.`);
-        mainboard = mainboard.filter(e => !illegalNames.has(e.name));
+        // Match by both exact name and front-face alias stored in legMap
+        mainboard = mainboard.filter(e =>
+          !illegalNames.has(e.name) && !illegalNames.has(frontFaceName(e.name))
+        );
       }
     }
     // Drop illegal sideboard cards
     const sideNames = sideboard.map(e => e.name);
     if (sideNames.length) {
-      const ph = sideNames.map(() => '?').join(',');
-      const rows = await c.env.DB.prepare(
-        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
-      ).bind(...sideNames).all<{ name: string; legalities: string }>();
+      const sideLegMap = await lookupCardLegalities(c.env.DB, sideNames);
       const illegalSide = new Set<string>();
-      for (const row of (rows.results ?? [])) {
-        try {
-          const leg = JSON.parse(row.legalities) as Record<string, string>;
-          if (leg[format] && leg[format] !== 'legal') illegalSide.add(row.name);
-        } catch { /* skip */ }
+      for (const [name, leg] of sideLegMap) {
+        if (leg[format] && leg[format] !== 'legal') illegalSide.add(name);
       }
-      if (illegalSide.size > 0) sideboard = sideboard.filter(e => !illegalSide.has(e.name));
+      if (illegalSide.size > 0) {
+        sideboard = sideboard.filter(e =>
+          !illegalSide.has(e.name) && !illegalSide.has(frontFaceName(e.name))
+        );
+      }
     }
   }
 
