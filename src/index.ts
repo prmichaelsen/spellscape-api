@@ -21,6 +21,8 @@
 //   POST   /api/migration/device-to-account   → migrate anon device data
 //
 //   POST   /api/ai/search                     → AI card search (allowlisted users)
+//   POST   /api/ai/generate-deck              → AI deck generation (allowlisted users)
+//   POST   /api/ai/archetype                  → archetype detection (authenticated users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
 //
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
@@ -76,8 +78,13 @@ const MAX_SETS_PER_CRON = 3;
 const SCRYFALL_DELAY_MS = 75;
 
 // ── Caps ──────────────────────────────────────────────────────────────────────
-const MONTHLY_LIMIT_USD = 1.00;   // per user per month
-const DAILY_GLOBAL_USD  = 3.00;   // across all users per day
+const MONTHLY_LIMIT_USD     = 1.00;  // per user per month
+const DAILY_GLOBAL_USD      = 3.00;  // across all users per day
+const DECK_GEN_DAILY_LIMIT  = 3;     // per-user deck-gen limit per day
+const SIDEBOARD_MAX         = 15;    // max sideboard cards
+const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
+  'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
+]);
 
 // ── Scryfall helpers ──────────────────────────────────────────────────────────
 
@@ -170,6 +177,105 @@ function computeCostUsd(usage: {
     ((usage.cache_creation_input_tokens ?? 0) * PRICE_CACHE_CREATION_PER_M / 1_000_000) +
     ((usage.cache_read_input_tokens      ?? 0) * PRICE_CACHE_READ_PER_M     / 1_000_000)
   );
+}
+
+// ── AI shared types + helpers ─────────────────────────────────────────────────
+
+type AiUsageTokens = {
+  input_tokens:                number;
+  output_tokens:               number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens:     number;
+};
+
+function zeroTokens(): AiUsageTokens {
+  return { input_tokens: 0, output_tokens: 0,
+    cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+}
+
+function addTokens(a: AiUsageTokens, b: Partial<AiUsageTokens>): AiUsageTokens {
+  return {
+    input_tokens:                a.input_tokens                + (b.input_tokens                ?? 0),
+    output_tokens:               a.output_tokens               + (b.output_tokens               ?? 0),
+    cache_creation_input_tokens: a.cache_creation_input_tokens + (b.cache_creation_input_tokens ?? 0),
+    cache_read_input_tokens:     a.cache_read_input_tokens     + (b.cache_read_input_tokens     ?? 0),
+  };
+}
+
+/** FNV-1a 32-bit hash, returned as 8-char hex. */
+function fnv1a32(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+/** Stable content-hash of a mainboard for archetype cache lookups. */
+function mainboardHash(entries: Array<{ name: string; count: number }>): string {
+  const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
+  return fnv1a32(sorted.map(e => `${e.name}:${e.count}`).join(','));
+}
+
+/** Call the AI gateway with structured JSON output. Returns parsed result + raw usage tokens. */
+async function callGatewayStructured<T>(
+  token: string,
+  system: string,
+  userMsg: string,
+  schema: unknown,
+  maxTokens: number,
+): Promise<{ result: T | null; tokens: Partial<AiUsageTokens> }> {
+  const payload = {
+    model:      AI_MODEL,
+    max_tokens: maxTokens,
+    system,
+    output_config: {
+      effort: 'low' as const,
+      format: { type: 'json_schema' as const, schema },
+    },
+    messages: [{ role: 'user', content: userMsg }],
+  };
+
+  let res: Response;
+  try {
+    res = await fetch(`${GATEWAY_BASE}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    console.error('[AI gateway] fetch error:', err);
+    return { result: null, tokens: {} };
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[AI gateway] error', res.status, errText);
+    return { result: null, tokens: {} };
+  }
+
+  let body: {
+    content?:    Array<{ type: string; text?: string }>;
+    usage?:      Partial<AiUsageTokens>;
+    stop_reason?: string;
+  };
+  try { body = await res.json(); } catch { return { result: null, tokens: {} }; }
+
+  const tb = body.content?.find(b => b.type === 'text');
+  if (!tb?.text) {
+    console.error('[AI gateway] no text block; stop_reason=', body.stop_reason);
+    return { result: null, tokens: body.usage ?? {} };
+  }
+
+  try {
+    return { result: JSON.parse(tb.text) as T, tokens: body.usage ?? {} };
+  } catch {
+    return { result: null, tokens: body.usage ?? {} };
+  }
 }
 
 // ── better-auth handler ───────────────────────────────────────────────────────
@@ -507,6 +613,98 @@ async function buildCandidateBlock(
   return `\nRecent cards you may not know (from sets released after your training cutoff):\n${lines.join('\n')}\n`;
 }
 
+/** Validate a generated deck against format rules; returns list of problem strings. */
+async function validateDeckRules(
+  db: D1Database,
+  mainboard: Array<{ name: string; count: number }>,
+  sideboard: Array<{ name: string; count: number }>,
+  format: string,
+): Promise<string[]> {
+  const problems: string[] = [];
+  const targetSize = (format === 'commander' || format === 'brawl') ? 100 : 60;
+  const singleton  = format === 'commander' || format === 'brawl' || format === 'oathbreaker';
+  const hasSide    = ['standard','pioneer','modern','legacy','vintage',
+                      'explorer','historic','alchemy'].includes(format);
+
+  const mainCount = mainboard.reduce((s, e) => s + e.count, 0);
+  if (mainCount !== targetSize) {
+    problems.push(`Mainboard has ${mainCount} cards; need exactly ${targetSize}.`);
+  }
+
+  for (const e of [...mainboard, ...sideboard]) {
+    if (BASIC_LANDS.has(e.name)) continue;
+    const max = singleton ? 1 : 4;
+    if (e.count > max) problems.push(`${e.name}: ${e.count} copies (max ${max}).`);
+  }
+
+  if (hasSide) {
+    const sideCount = sideboard.reduce((s, e) => s + e.count, 0);
+    if (sideCount > SIDEBOARD_MAX) {
+      problems.push(`Sideboard has ${sideCount} cards (max ${SIDEBOARD_MAX}).`);
+    }
+  }
+
+  // Format legality via D1 card cache (UNKNOWN-set cards; KNOWN-set cards are trusted).
+  if (format && format !== 'any') {
+    const allNames = [...mainboard, ...sideboard].map(e => e.name);
+    if (allNames.length) {
+      const ph = allNames.map(() => '?').join(',');
+      const rows = await db.prepare(
+        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
+      ).bind(...allNames).all<{ name: string; legalities: string }>();
+      for (const row of (rows.results ?? [])) {
+        try {
+          const leg = JSON.parse(row.legalities) as Record<string, string>;
+          const status = leg[format];
+          if (status && status !== 'legal') {
+            problems.push(`${row.name} is not legal in ${format}.`);
+          }
+        } catch { /* skip */ }
+      }
+    }
+  }
+
+  return problems;
+}
+
+/**
+ * Pick basic lands to backfill a deck to target size.
+ * Distributes proportionally among existing basic land types in the deck;
+ * falls back to Mountain if no basics are present.
+ */
+function pickBasicsToBackfill(
+  mainboard: Array<{ name: string; count: number }>,
+  needed: number,
+): Array<{ name: string; count: number }> {
+  if (needed <= 0) return [];
+
+  const basicCounts: Record<string, number> = {};
+  let totalBasics = 0;
+  for (const e of mainboard) {
+    if (BASIC_LANDS.has(e.name)) {
+      basicCounts[e.name] = (basicCounts[e.name] ?? 0) + e.count;
+      totalBasics += e.count;
+    }
+  }
+
+  if (totalBasics > 0) {
+    const result: Array<{ name: string; count: number }> = [];
+    let remaining = needed;
+    const entries = Object.entries(basicCounts);
+    for (let i = 0; i < entries.length; i++) {
+      const [land, cnt] = entries[i];
+      const share = i === entries.length - 1
+        ? remaining
+        : Math.max(0, Math.round(needed * cnt / totalBasics));
+      if (share > 0) result.push({ name: land, count: share });
+      remaining -= share;
+    }
+    return result;
+  }
+
+  return [{ name: 'Mountain', count: needed }];
+}
+
 app.post('/api/ai/search', async (c) => {
   if (!c.env.GATEWAY_TOKEN) {
     return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
@@ -793,6 +991,498 @@ app.get('/api/ai/usage', async (c) => {
     monthly_limit_usd:   MONTHLY_LIMIT_USD,
     requests_this_month: row?.request_count ?? 0,
     ai_enabled:          !!allowed,
+  });
+});
+
+// ── AI deck generation ────────────────────────────────────────────────────────
+
+type GenDeckCard   = { name: string; count: number; role: string };
+type SideDeckCard  = { name: string; count: number; reason: string };
+type GenDeckResult = {
+  name:      string;
+  archetype: string;
+  strategy:  string;
+  mainboard: GenDeckCard[];
+  sideboard: SideDeckCard[];
+  key_cards: string[];
+};
+
+/** Persist AI usage tokens to D1 and global KV cap. Returns updated monthly cost. */
+async function recordAiUsage(
+  db: D1Database,
+  kv: KVNamespace,
+  username: string,
+  tokens: AiUsageTokens,
+  existingDayTotal: number,
+): Promise<number> {
+  const month = currentMonth();
+  const costUsd = computeCostUsd(tokens);
+  const nowMs   = Date.now();
+
+  await db.prepare(`
+    INSERT INTO ai_usage (username, month, input_tokens, output_tokens,
+      cache_creation_input_tokens, cache_read_input_tokens,
+      cost_usd, request_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(username, month) DO UPDATE SET
+      input_tokens                = input_tokens + excluded.input_tokens,
+      output_tokens               = output_tokens + excluded.output_tokens,
+      cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
+      cache_read_input_tokens     = cache_read_input_tokens + excluded.cache_read_input_tokens,
+      cost_usd                    = cost_usd + excluded.cost_usd,
+      request_count               = request_count + 1,
+      updated_at                  = excluded.updated_at
+  `).bind(
+    username, month,
+    tokens.input_tokens, tokens.output_tokens,
+    tokens.cache_creation_input_tokens, tokens.cache_read_input_tokens,
+    costUsd, nowMs,
+  ).run();
+
+  const dayKey = `ai:daily:${currentDate()}`;
+  await kv.put(dayKey, String(existingDayTotal + costUsd), { expirationTtl: 86400 * 2 });
+
+  return costUsd;
+}
+
+app.post('/api/ai/generate-deck', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in to use AI deck generation' }, 401);
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) return c.json({ error: 'AI deck generation is coming soon for your account.' }, 403);
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
+  }
+
+  // 4. Per-user monthly cap
+  const month     = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
+  }
+
+  // 5. Per-user daily deck-gen limit
+  const deckGenKey   = `ai:deck-gen:${username}:${currentDate()}`;
+  const deckGenCount = parseInt((await c.env.AI_KV.get(deckGenKey)) ?? '0', 10);
+  if (deckGenCount >= DECK_GEN_DAILY_LIMIT) {
+    return c.json({ error: `Deck generation limit reached (${DECK_GEN_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
+  }
+
+  // 6. Parse request
+  const body = await c.req.json() as {
+    description?: unknown;
+    format?: unknown;
+    must_include?: unknown;
+  };
+  const description = String(body.description ?? '').trim().slice(0, 500);
+  if (!description) return c.json({ error: 'description is required' }, 400);
+  const format     = String(body.format ?? 'standard').trim().toLowerCase().slice(0, 20);
+  const mustInc    = Array.isArray(body.must_include)
+    ? (body.must_include as unknown[]).map(n => String(n).trim()).filter(Boolean).slice(0, 10)
+    : [];
+
+  const targetSize = (format === 'commander' || format === 'brawl') ? 100 : 60;
+  const singleton  = format === 'commander' || format === 'brawl' || format === 'oathbreaker';
+  const hasSide    = ['standard','pioneer','modern','legacy','vintage',
+                      'explorer','historic','alchemy'].includes(format);
+
+  // 7. Candidate injection for UNKNOWN sets
+  const candidateBlock = await buildCandidateBlock(c.env.DB, description, [], format);
+
+  // 8. Schema + prompts
+  const deckCardSchema = {
+    type: 'object' as const,
+    properties: {
+      name:  { type: 'string' as const, description: 'Exact Oracle card name.' },
+      count: { type: 'number' as const, description: 'Integer number of copies.' },
+      role:  { type: 'string' as const, description: '1-2 sentence role in the deck.' },
+    },
+    required: ['name', 'count', 'role'] as const,
+    additionalProperties: false as const,
+  };
+  const sideCardSchema = {
+    type: 'object' as const,
+    properties: {
+      name:   { type: 'string' as const },
+      count:  { type: 'number' as const },
+      reason: { type: 'string' as const, description: '1 sentence.' },
+    },
+    required: ['name', 'count', 'reason'] as const,
+    additionalProperties: false as const,
+  };
+  const genDeckSchema = {
+    type: 'object' as const,
+    properties: {
+      name:      { type: 'string' as const, description: 'Deck name (3-5 words).' },
+      archetype: { type: 'string' as const, description: 'Archetype label (e.g. "Mono-Red Aggro").' },
+      strategy:  { type: 'string' as const, description: 'Strategy overview (2-4 sentences).' },
+      mainboard: { type: 'array' as const,
+                   description: `Exactly ${targetSize} total cards across all entries.`,
+                   items: deckCardSchema },
+      sideboard: { type: 'array' as const,
+                   description: hasSide ? 'Up to 15 sideboard cards.' : 'Empty array for this format.',
+                   items: sideCardSchema },
+      key_cards: { type: 'array' as const,
+                   description: 'Up to 5 key card names.',
+                   items: { type: 'string' as const } },
+    },
+    required: ['name', 'archetype', 'strategy', 'mainboard', 'sideboard', 'key_cards'] as const,
+    additionalProperties: false as const,
+  };
+
+  const systemPrompt =
+    'You are a Magic: The Gathering deck-building expert. ' +
+    `Build a complete, legal, synergized deck for the format: ${format}. ` +
+    `Total mainboard cards: exactly ${targetSize}${singleton
+      ? ' (singleton format — max 1 copy of each non-basic card)'
+      : ' (max 4 copies of each non-basic card)'}. ` +
+    `Use only cards that are legal in ${format}. Use exact Oracle card names.`;
+
+  let userMsg = `Build a ${format} deck: ${description}`;
+  if (mustInc.length) userMsg += `\nMust include: ${mustInc.join(', ')}`;
+  if (candidateBlock) userMsg += candidateBlock;
+
+  // 9. First AI call
+  let totalTokens = zeroTokens();
+  const { result: firstResult, tokens: tokens1 } =
+    await callGatewayStructured<GenDeckResult>(
+      c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, genDeckSchema, 7000,
+    );
+  totalTokens = addTokens(totalTokens, tokens1);
+
+  if (!firstResult?.mainboard?.length) {
+    await recordAiUsage(c.env.DB, c.env.AI_KV, username, totalTokens, dayTotal);
+    return c.json({ error: 'AI could not generate a deck. Try rephrasing.' }, 422);
+  }
+
+  // Normalize counts to integers
+  const normalize = (cards: GenDeckCard[]): GenDeckCard[] =>
+    cards.map(e => ({ ...e, count: Math.max(1, Math.floor(Number(e.count) || 1)) }));
+  const normalizeSide = (cards: SideDeckCard[]): SideDeckCard[] =>
+    cards.map(e => ({ ...e, count: Math.max(1, Math.floor(Number(e.count) || 1)) }));
+
+  let mainboard = normalize(Array.isArray(firstResult.mainboard) ? firstResult.mainboard : []);
+  let sideboard = normalizeSide(Array.isArray(firstResult.sideboard) ? firstResult.sideboard : []);
+  let deckName  = String(firstResult.name  ?? description.slice(0, 60)).trim();
+  let strategy  = String(firstResult.strategy ?? '').trim();
+  let archetype = String(firstResult.archetype ?? '').trim();
+  let keyCards  = Array.isArray(firstResult.key_cards)
+    ? firstResult.key_cards.map(k => String(k)).filter(Boolean)
+    : [];
+
+  // 10. Validate
+  let problems = await validateDeckRules(c.env.DB, mainboard, sideboard, format);
+
+  // 11. One retry if problems exist
+  if (problems.length > 0) {
+    const retryMsg = userMsg +
+      `\n\nYour previous attempt had these problems:\n${problems.map(p => `- ${p}`).join('\n')}` +
+      `\nPlease return a corrected deck that fixes all problems.`;
+
+    const { result: retryResult, tokens: tokens2 } =
+      await callGatewayStructured<GenDeckResult>(
+        c.env.GATEWAY_TOKEN!, systemPrompt, retryMsg, genDeckSchema, 7000,
+      );
+    totalTokens = addTokens(totalTokens, tokens2);
+
+    if (retryResult?.mainboard?.length) {
+      mainboard = normalize(Array.isArray(retryResult.mainboard) ? retryResult.mainboard : mainboard);
+      sideboard = normalizeSide(Array.isArray(retryResult.sideboard) ? retryResult.sideboard : sideboard);
+      deckName  = String(retryResult.name ?? deckName).trim() || deckName;
+      strategy  = String(retryResult.strategy ?? strategy).trim() || strategy;
+      archetype = String(retryResult.archetype ?? archetype).trim() || archetype;
+      keyCards  = Array.isArray(retryResult.key_cards)
+        ? retryResult.key_cards.map(k => String(k)).filter(Boolean)
+        : keyCards;
+      problems = await validateDeckRules(c.env.DB, mainboard, sideboard, format);
+    }
+  }
+
+  // 12. Post-retry repair: drop illegal cards, enforce copy limits, backfill with lands
+  const changes: string[] = [];
+
+  // Drop cards with too many copies (clamp to max)
+  const maxCopies = singleton ? 1 : 4;
+  for (const e of mainboard) {
+    if (!BASIC_LANDS.has(e.name) && e.count > maxCopies) {
+      changes.push(`${e.name}: reduced to ${maxCopies} copies.`);
+      e.count = maxCopies;
+    }
+  }
+  for (const e of sideboard) {
+    if (!BASIC_LANDS.has(e.name) && e.count > maxCopies) {
+      e.count = maxCopies;
+    }
+  }
+
+  // Drop format-illegal cards (from D1 known-illegal set)
+  if (format && format !== 'any') {
+    const allNames = mainboard.map(e => e.name);
+    if (allNames.length) {
+      const ph = allNames.map(() => '?').join(',');
+      const rows = await c.env.DB.prepare(
+        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
+      ).bind(...allNames).all<{ name: string; legalities: string }>();
+      const illegalNames = new Set<string>();
+      for (const row of (rows.results ?? [])) {
+        try {
+          const leg = JSON.parse(row.legalities) as Record<string, string>;
+          if (leg[format] && leg[format] !== 'legal') illegalNames.add(row.name);
+        } catch { /* skip */ }
+      }
+      if (illegalNames.size > 0) {
+        changes.push(`Dropped illegal cards: ${[...illegalNames].join(', ')}.`);
+        mainboard = mainboard.filter(e => !illegalNames.has(e.name));
+      }
+    }
+    // Drop illegal sideboard cards
+    const sideNames = sideboard.map(e => e.name);
+    if (sideNames.length) {
+      const ph = sideNames.map(() => '?').join(',');
+      const rows = await c.env.DB.prepare(
+        `SELECT name, legalities FROM cards_cache WHERE name IN (${ph})`
+      ).bind(...sideNames).all<{ name: string; legalities: string }>();
+      const illegalSide = new Set<string>();
+      for (const row of (rows.results ?? [])) {
+        try {
+          const leg = JSON.parse(row.legalities) as Record<string, string>;
+          if (leg[format] && leg[format] !== 'legal') illegalSide.add(row.name);
+        } catch { /* skip */ }
+      }
+      if (illegalSide.size > 0) sideboard = sideboard.filter(e => !illegalSide.has(e.name));
+    }
+  }
+
+  // Clamp sideboard to max 15
+  if (hasSide) {
+    let sideCount = sideboard.reduce((s, e) => s + e.count, 0);
+    while (sideCount > SIDEBOARD_MAX && sideboard.length > 0) {
+      const last = sideboard[sideboard.length - 1];
+      const over = sideCount - SIDEBOARD_MAX;
+      if (last.count <= over) { sideboard.pop(); sideCount -= last.count; }
+      else { last.count -= over; sideCount = SIDEBOARD_MAX; }
+    }
+  }
+
+  // Backfill mainboard with basic lands to reach target size
+  const mainCount = mainboard.reduce((s, e) => s + e.count, 0);
+  const deficit   = targetSize - mainCount;
+  if (deficit > 0) {
+    changes.push(`Added ${deficit} basic land${deficit !== 1 ? 's' : ''} to reach ${targetSize} cards.`);
+    const fills = pickBasicsToBackfill(mainboard, deficit);
+    for (const fill of fills) {
+      const existing = mainboard.find(e => e.name === fill.name);
+      if (existing) existing.count += fill.count;
+      else mainboard.push({ name: fill.name, count: fill.count, role: 'Mana source.' });
+    }
+  } else if (deficit < 0) {
+    // Over target — trim from the end (non-basics first)
+    let excess = -deficit;
+    // Try trimming non-basics first (reduce smallest-count non-basics)
+    const nonBasics = mainboard.filter(e => !BASIC_LANDS.has(e.name));
+    for (const e of [...nonBasics].sort((a, b) => a.count - b.count)) {
+      if (excess <= 0) break;
+      const trim = Math.min(e.count - 1, excess);
+      if (trim > 0) { e.count -= trim; excess -= trim; }
+    }
+    // If still over, trim basics
+    if (excess > 0) {
+      const basics = mainboard.filter(e => BASIC_LANDS.has(e.name));
+      for (const e of [...basics].sort((a, b) => b.count - a.count)) {
+        if (excess <= 0) break;
+        const trim = Math.min(e.count - 1, excess);
+        if (trim > 0) { e.count -= trim; excess -= trim; }
+      }
+    }
+    mainboard = mainboard.filter(e => e.count > 0);
+    if (excess !== 0) changes.push('Trimmed deck to target size.');
+  }
+
+  // 13. Record usage + deck-gen count
+  const costUsd = await recordAiUsage(c.env.DB, c.env.AI_KV, username, totalTokens, dayTotal);
+  await c.env.AI_KV.put(deckGenKey, String(deckGenCount + 1), { expirationTtl: 86400 * 2 });
+
+  // 14. Fetch updated monthly usage for response
+  const updatedUsage = await c.env.DB.prepare(
+    `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
+
+  console.log(
+    `[AI deck-gen] user=${username} format=${format} ` +
+    `input=${totalTokens.input_tokens} output=${totalTokens.output_tokens} ` +
+    `cost=$${costUsd.toFixed(6)} changes=${changes.length}`,
+  );
+
+  return c.json({
+    name: deckName,
+    archetype,
+    strategy,
+    mainboard,
+    sideboard,
+    key_cards: keyCards,
+    changes,
+    usage: {
+      cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
+      cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
+      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      requests_this_month:   updatedUsage?.request_count ?? 1,
+    },
+  });
+});
+
+// ── AI archetype detection ────────────────────────────────────────────────────
+
+type ArchetypeResult = {
+  archetype:  string;
+  macro_role: string;
+  summary:    string;
+  key_cards:  string[];
+};
+
+app.post('/api/ai/archetype', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ archetype: null }, 200);
+  }
+
+  // 1. Auth (no allowlist required; signed-out users silently get nothing)
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ archetype: null }, 401);
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ archetype: null }, 401);
+
+  // 2. Check monthly budget (over-budget users silently get nothing)
+  const month     = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ archetype: null }, 200);
+  }
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ archetype: null }, 200);
+  }
+
+  // 4. Parse request
+  const body = await c.req.json() as {
+    deck?: unknown;
+    format?: unknown;
+  };
+  const rawDeck = Array.isArray(body.deck) ? body.deck : [];
+  const deck: Array<{ name: string; count: number }> = rawDeck
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({
+      name:  String((e as { name?: unknown }).name  ?? '').trim().slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 150);
+
+  if (deck.length < 40) return c.json({ archetype: null }, 200);
+  const format = String(body.format ?? '').trim().toLowerCase().slice(0, 20);
+
+  // 5. Compute deck hash and check D1 cache
+  const hash    = mainboardHash(deck);
+  const cached  = await c.env.DB.prepare(
+    `SELECT archetype, macro_role, summary, key_cards FROM ai_archetype_cache WHERE deck_hash = ?`
+  ).bind(hash).first<{ archetype: string; macro_role: string; summary: string; key_cards: string }>();
+
+  if (cached) {
+    // Cache hit — free, no budget deduction
+    let keyCards: string[] = [];
+    try { keyCards = JSON.parse(cached.key_cards) as string[]; } catch { /* skip */ }
+    return c.json({
+      archetype:  cached.archetype,
+      macro_role: cached.macro_role,
+      summary:    cached.summary,
+      key_cards:  keyCards,
+    });
+  }
+
+  // 6. Cache miss — call AI
+  const archetypeSchema = {
+    type: 'object' as const,
+    properties: {
+      archetype:  { type: 'string' as const, description: 'Short archetype name (e.g. "Mono-Red Aggro").' },
+      macro_role: { type: 'string' as const,
+                    description: 'One of: aggro, midrange, control, combo, ramp, tempo.' },
+      summary:    { type: 'string' as const, description: 'Strategy summary (1-2 sentences).' },
+      key_cards:  { type: 'array' as const,
+                    description: 'Up to 5 key card names.',
+                    items: { type: 'string' as const } },
+    },
+    required: ['archetype', 'macro_role', 'summary', 'key_cards'] as const,
+    additionalProperties: false as const,
+  };
+
+  const systemPrompt =
+    'You are a Magic: The Gathering deck analyst. ' +
+    'Analyze the deck list and return the archetype, macro role, strategy summary, and key cards.';
+
+  const deckLines = deck.slice(0, 100).map(e => `${e.count} ${e.name}`).join('\n');
+  const userMsg = `Analyze this${format ? ` ${format}` : ''} deck:\n\nMainboard:\n${deckLines}`;
+
+  const { result, tokens } = await callGatewayStructured<ArchetypeResult>(
+    c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, archetypeSchema, 2500,
+  );
+
+  if (!result?.archetype) {
+    return c.json({ archetype: null }, 200);
+  }
+
+  const keyCards = Array.isArray(result.key_cards)
+    ? result.key_cards.map(k => String(k)).filter(Boolean).slice(0, 5)
+    : [];
+
+  // 7. Insert to D1 cache
+  await c.env.DB.prepare(`
+    INSERT OR REPLACE INTO ai_archetype_cache
+      (deck_hash, archetype, macro_role, summary, key_cards, format, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(hash, result.archetype, result.macro_role ?? '', result.summary ?? '',
+    JSON.stringify(keyCards), format, Date.now()).run();
+
+  // 8. Record usage
+  const aiTokens: AiUsageTokens = {
+    input_tokens:                tokens.input_tokens                ?? 0,
+    output_tokens:               tokens.output_tokens               ?? 0,
+    cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
+  };
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal);
+
+  console.log(
+    `[AI archetype] user=${username} hash=${hash} ` +
+    `input=${aiTokens.input_tokens} output=${aiTokens.output_tokens}`,
+  );
+
+  return c.json({
+    archetype:  result.archetype,
+    macro_role: result.macro_role ?? '',
+    summary:    result.summary    ?? '',
+    key_cards:  keyCards,
   });
 });
 
