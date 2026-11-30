@@ -1234,7 +1234,7 @@ app.post('/api/ai/chat', async (c) => {
           properties: {
             op:            { type: 'string'  as const, enum: ['add', 'remove', 'move_to_sideboard', 'set_count'] as const },
             name:          { type: 'string'  as const, description: 'Exact Oracle card name.' },
-            quantity:      { type: 'integer' as const, minimum: 1, maximum: 4 },
+            quantity:      { type: 'integer' as const },
             to_sideboard:  { type: 'boolean' as const },
             from_sideboard:{ type: 'boolean' as const },
           },
