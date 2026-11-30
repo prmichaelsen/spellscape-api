@@ -25,6 +25,7 @@
 //
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
 //   POST   /api/admin/ai-allowlist            → add/remove username (ADMIN_SECRET)
+//   POST   /api/admin/sync                    → trigger card cache sync + set probes (ADMIN_SECRET)
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -594,41 +595,47 @@ app.post('/api/ai/search', async (c) => {
     userMessage += candidateBlock;
   }
 
-  // 8. Call Claude via gateway with tool_use for structured output
-  const recommendTool = {
-    name: 'recommend_cards',
-    description: 'Return card recommendations with an overall reasoning and per-card reasoning.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        reasoning: {
-          type: 'string' as const,
-          description: 'Overall reasoning for the recommendations (2-4 sentences).',
-        },
-        cards: {
-          type: 'array' as const,
-          description: 'Up to 20 recommended cards.',
-          items: {
-            type: 'object' as const,
-            properties: {
-              name: { type: 'string' as const, description: 'Exact Oracle card name.' },
-              reasoning: { type: 'string' as const, description: '1-2 sentence explanation.' },
-            },
-            required: ['name', 'reasoning'],
+  // 8. Call Claude via gateway with structured JSON output (output_config.format.json_schema).
+  // tool_choice type "tool"/"any" is not supported by claude-opus-5-5; structured outputs
+  // are the correct approach for guaranteed JSON responses on this model.
+  const recommendSchema = {
+    type: 'object' as const,
+    properties: {
+      reasoning: {
+        type: 'string' as const,
+        description: 'Overall reasoning for the recommendations (2-4 sentences).',
+      },
+      cards: {
+        type: 'array' as const,
+        description: 'Up to 20 recommended cards.',
+        items: {
+          type: 'object' as const,
+          properties: {
+            name: { type: 'string' as const, description: 'Exact Oracle card name.' },
+            reasoning: { type: 'string' as const, description: '1-2 sentence explanation.' },
           },
-          maxItems: 20,
+          required: ['name', 'reasoning'] as const,
+          additionalProperties: false as const,
         },
       },
-      required: ['reasoning', 'cards'],
     },
+    required: ['reasoning', 'cards'] as const,
+    additionalProperties: false as const,
   };
 
+  // claude-opus-5-5: adaptive thinking is always on; at medium effort (default)
+  // it consumes all tokens in thinking before writing the response.
+  // Use effort:"low" so the model skips thinking for this simple task.
+  // max_tokens covers thinking + response; 4000 is safe even when some
+  // thinking occurs at low effort.
   const aiPayload = {
     model: AI_MODEL,
-    max_tokens: 2000,
+    max_tokens: 4000,
     system: systemPrompt,
-    tools: [recommendTool],
-    tool_choice: { type: 'tool', name: 'recommend_cards' },
+    output_config: {
+      effort: 'low' as const,
+      format: { type: 'json_schema' as const, schema: recommendSchema },
+    },
     messages: [{ role: 'user', content: userMessage }],
   };
 
@@ -657,9 +664,7 @@ app.post('/api/ai/search', async (c) => {
   let aiBody: {
     content?: Array<{
       type: string;
-      id?: string;
-      name?: string;
-      input?: unknown;
+      text?: string;
     }>;
     usage?: {
       input_tokens?: number;
@@ -674,13 +679,20 @@ app.post('/api/ai/search', async (c) => {
     return c.json({ error: 'AI response was malformed.' }, 502);
   }
 
-  // 9. Extract tool_use result
-  const toolBlock = aiBody.content?.find(b => b.type === 'tool_use' && b.name === 'recommend_cards');
-  if (!toolBlock?.input) {
+  // 9. Extract structured JSON result from text block
+  const textBlock = aiBody.content?.find(b => b.type === 'text');
+  if (!textBlock?.text) {
+    console.error('[AI] no text block; content=', JSON.stringify(aiBody.content), 'stop_reason=', (aiBody as unknown as { stop_reason?: string }).stop_reason);
     return c.json({ error: 'AI could not generate recommendations. Try rephrasing.' }, 422);
   }
 
-  const toolInput = toolBlock.input as { reasoning?: unknown; cards?: unknown };
+  let toolInput: { reasoning?: unknown; cards?: unknown };
+  try {
+    toolInput = JSON.parse(textBlock.text) as { reasoning?: unknown; cards?: unknown };
+  } catch {
+    return c.json({ error: 'AI response was malformed.' }, 502);
+  }
+
   const reasoning = String(toolInput.reasoning ?? '').trim();
   const rawCards = Array.isArray(toolInput.cards) ? toolInput.cards : [];
   const cards = rawCards
@@ -825,6 +837,132 @@ app.post('/api/admin/ai-allowlist', async (c) => {
     ).bind(username).run();
     return c.json({ ok: true, action: 'removed', username });
   }
+});
+
+// ── Admin: on-demand card cache sync + set probes ────────────────────────────
+
+// POST /api/admin/sync
+// Triggers runCardCacheSync (all eligible sets from last 24 months) then
+// runSetProbes for the AI model.  Runs synchronously inside the Worker —
+// Workers have a 30s CPU limit for free tier but 15 min for paid; this call
+// may time out on first run with many sets.  On timeout the Worker will have
+// partially synced; re-call until D1 cards_cache is populated.
+app.post('/api/admin/sync', async (c) => {
+  if (!requireAdmin(c.env, c.req.raw)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+
+  const results: {
+    cardCacheSync: string;
+    setProbes: string;
+  } = { cardCacheSync: 'pending', setProbes: 'pending' };
+
+  try {
+    // First run: sync all uncached sets from last 24 months, newest first.
+    // MAX_SETS_PER_CRON (3) is for cron only; here we pass a high limit.
+    await runCardCacheSync(c.env.DB, { maxSets: 999, monthsBack: 24 });
+    results.cardCacheSync = 'ok';
+  } catch (err) {
+    results.cardCacheSync = `error: ${String(err)}`;
+  }
+
+  if (c.env.GATEWAY_TOKEN) {
+    try {
+      await runSetProbes(c.env.DB, c.env.GATEWAY_TOKEN);
+      results.setProbes = 'ok';
+    } catch (err) {
+      results.setProbes = `error: ${String(err)}`;
+    }
+  } else {
+    results.setProbes = 'skipped: GATEWAY_TOKEN not set';
+  }
+
+  return c.json(results);
+});
+
+// POST /api/admin/ai-probe
+// Admin-only. Makes one test AI call and returns the raw gateway response.
+// Used to diagnose structured-output field names and gateway behavior.
+app.post('/api/admin/ai-probe', async (c) => {
+  if (!requireAdmin(c.env, c.req.raw)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'GATEWAY_TOKEN not set' }, 503);
+  }
+  const payload = {
+    model: AI_MODEL,
+    max_tokens: 100,
+    output_config: { format: { type: 'json_schema' as const, schema: {
+      type: 'object' as const,
+      properties: { answer: { type: 'string' as const } },
+      required: ['answer'] as const,
+      additionalProperties: false as const,
+    }}},
+    messages: [{ role: 'user', content: 'Reply with a JSON object with key "answer" and value "pong".' }],
+  };
+  const res = await fetch(`${GATEWAY_BASE}/v1/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${c.env.GATEWAY_TOKEN}`,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.text();
+  return c.json({ status: res.status, body });
+});
+
+// GET /api/admin/sync-dry-run
+// Returns what runCardCacheSync would sync without actually writing.
+// Admin-only. Used to diagnose why D1 is empty after a sync "ok".
+app.get('/api/admin/sync-dry-run', async (c) => {
+  if (!requireAdmin(c.env, c.req.raw)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  const monthsBack = 24;
+  const maxSets = 999;
+  const setsRes = await scryfallFetch(`${SCRYFALL_BASE}/sets`);
+  if (!setsRes.ok) {
+    return c.json({ error: `Scryfall /sets failed: ${setsRes.status}` }, 502);
+  }
+  const setsBody = await setsRes.json() as {
+    data: Array<{ code: string; set_type: string; name: string; released_at: string; card_count: number }>;
+  };
+  const eligible = setsBody.data.filter(s => CACHEABLE_SET_TYPES.has(s.set_type));
+
+  const setCodes = eligible.map(s => s.code);
+  let cachedCodes = new Set<string>();
+  if (setCodes.length > 0) {
+    // Chunk to stay under D1's 100-param limit
+    for (let i = 0; i < setCodes.length; i += 90) {
+      const chunk = setCodes.slice(i, i + 90);
+      const ph = chunk.map(() => '?').join(',');
+      const cached = await c.env.DB.prepare(
+        `SELECT DISTINCT set_code FROM cards_cache WHERE set_code IN (${ph})`
+      ).bind(...chunk).all<{ set_code: string }>();
+      (cached.results ?? []).forEach(r => cachedCodes.add(r.set_code));
+    }
+  }
+
+  const cutoffDate = monthsBack > 0
+    ? new Date(Date.now() - monthsBack * 30.5 * 24 * 3600 * 1000).toISOString().slice(0, 10)
+    : null;
+
+  const toSync = eligible
+    .filter(s => !cachedCodes.has(s.code))
+    .filter(s => cutoffDate === null || s.released_at >= cutoffDate)
+    .sort((a, b) => b.released_at.localeCompare(a.released_at))
+    .slice(0, maxSets);
+
+  return c.json({
+    eligible_total: eligible.length,
+    already_cached: cachedCodes.size,
+    cutoff_date: cutoffDate,
+    to_sync_count: toSync.length,
+    to_sync_sets: toSync.map(s => ({ code: s.code, name: s.name, released_at: s.released_at })),
+  });
 });
 
 // ── Meta decklists (public) ───────────────────────────────────────────────────
@@ -1090,7 +1228,11 @@ app.onError((e, c) => {
  * Sync card rows from Scryfall for sets not yet cached.
  * Runs at most MAX_SETS_PER_CRON sets per invocation to stay within 30s.
  */
-async function runCardCacheSync(db: D1Database): Promise<void> {
+async function runCardCacheSync(
+  db: D1Database,
+  options: { maxSets?: number; monthsBack?: number } = {},
+): Promise<void> {
+  const { maxSets = MAX_SETS_PER_CRON, monthsBack = 0 } = options;
   // 1. Fetch Scryfall /sets
   const setsRes = await scryfallFetch(`${SCRYFALL_BASE}/sets`);
   if (!setsRes.ok) {
@@ -1107,19 +1249,30 @@ async function runCardCacheSync(db: D1Database): Promise<void> {
   // 2. Filter to cacheable set types
   const eligible = setsBody.data.filter(s => CACHEABLE_SET_TYPES.has(s.set_type));
 
-  // 3. Find which sets already have cards in cache
+  // 3. Find which sets already have cards in cache.
+  //    Chunk to 90 params per query to stay under D1's parameter limit.
   const setCodes = eligible.map(s => s.code);
-  const ph = setCodes.map(() => '?').join(',');
-  const cached = await db.prepare(
-    `SELECT DISTINCT set_code FROM cards_cache WHERE set_code IN (${ph})`
-  ).bind(...setCodes).all<{ set_code: string }>();
-  const cachedCodes = new Set((cached.results ?? []).map(r => r.set_code));
+  const cachedCodes = new Set<string>();
+  for (let i = 0; i < setCodes.length; i += 90) {
+    const chunk = setCodes.slice(i, i + 90);
+    const ph = chunk.map(() => '?').join(',');
+    const cached = await db.prepare(
+      `SELECT DISTINCT set_code FROM cards_cache WHERE set_code IN (${ph})`
+    ).bind(...chunk).all<{ set_code: string }>();
+    (cached.results ?? []).forEach(r => cachedCodes.add(r.set_code));
+  }
 
-  // 4. Process up to MAX_SETS_PER_CRON uncached sets (newest first)
+  // 4. Process up to maxSets uncached sets (newest first).
+  //    When monthsBack > 0, skip sets older than that many months.
+  const cutoffDate = monthsBack > 0
+    ? new Date(Date.now() - monthsBack * 30.5 * 24 * 3600 * 1000).toISOString().slice(0, 10)
+    : null;
+
   const toSync = eligible
     .filter(s => !cachedCodes.has(s.code))
+    .filter(s => cutoffDate === null || s.released_at >= cutoffDate)
     .sort((a, b) => b.released_at.localeCompare(a.released_at))
-    .slice(0, MAX_SETS_PER_CRON);
+    .slice(0, maxSets);
 
   for (const set of toSync) {
     console.log(`[cron] syncing set ${set.code} (${set.name})`);
@@ -1143,9 +1296,10 @@ async function runCardCacheSync(db: D1Database): Promise<void> {
         next_page?: string;
       };
 
-      // Batch insert cards
-      for (const card of body.data) {
-        await db.prepare(`
+      // Batch insert cards via db.batch() — one HTTP round-trip per page
+      // instead of one per card, cutting D1 round-trips by ~175×.
+      const stmts = body.data.map(card =>
+        db.prepare(`
           INSERT OR IGNORE INTO cards_cache
             (id, name, mana_cost, type_line, oracle_text, colors,
              color_identity, legalities, set_code, released_at)
@@ -1161,8 +1315,9 @@ async function runCardCacheSync(db: D1Database): Promise<void> {
           JSON.stringify(card.legalities ?? {}),
           set.code,
           set.released_at,
-        ).run();
-      }
+        )
+      );
+      if (stmts.length > 0) await db.batch(stmts);
 
       page++;
       url = body.has_more ? (body.next_page ?? null) : null;
@@ -1208,13 +1363,42 @@ async function runSetProbes(db: D1Database, gatewayToken: string): Promise<void>
       continue;
     }
 
-    // Probe: ask model to list 15 cards from this set
+    // Probe: ask model to list 15 cards from this set using structured output.
+    // claude-opus-5-5: use effort:"low" to reduce/skip adaptive thinking so
+    // the token budget is not exhausted before the JSON response is written.
+    // At effort:"low" thinking may still consume ~800 tokens; max_tokens:2500
+    // leaves ~1700 for the actual JSON response (plenty for 15 card entries).
     const probePayload = {
       model: AI_MODEL,
-      max_tokens: 400,
+      max_tokens: 2500,
+      output_config: {
+        effort: 'low' as const,
+        format: {
+          type: 'json_schema' as const,
+          schema: {
+            type: 'object' as const,
+            properties: {
+              cards: {
+                type: 'array' as const,
+                items: {
+                  type: 'object' as const,
+                  properties: {
+                    name: { type: 'string' as const },
+                    mana_cost: { type: 'string' as const },
+                  },
+                  required: ['name', 'mana_cost'] as const,
+                  additionalProperties: false as const,
+                },
+              },
+            },
+            required: ['cards'] as const,
+            additionalProperties: false as const,
+          },
+        },
+      },
       messages: [{
         role: 'user',
-        content: `List exactly 15 cards from the Magic: The Gathering set with code "${setCode}". For each card give its exact Oracle name and mana cost. Reply as JSON: {"cards":[{"name":"...","mana_cost":"..."},...]}`,
+        content: `List exactly 15 cards from the Magic: The Gathering set with code "${setCode}". For each card give its exact Oracle name and mana cost.`,
       }],
     };
 
@@ -1233,8 +1417,7 @@ async function runSetProbes(db: D1Database, gatewayToken: string): Promise<void>
         const body = await r.json() as { content?: Array<{ type: string; text?: string }> };
         const textBlock = body.content?.find(b => b.type === 'text');
         const raw = textBlock?.text ?? '';
-        const jsonStr = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-        const parsed = JSON.parse(jsonStr) as { cards?: Array<{ name: string }> };
+        const parsed = JSON.parse(raw) as { cards?: Array<{ name: string }> };
         const probeCards = (parsed.cards ?? []).map(c => c.name.trim().toLowerCase());
 
         // Count how many match names in cache
