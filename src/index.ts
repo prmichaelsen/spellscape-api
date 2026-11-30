@@ -21,6 +21,10 @@
 //   POST   /api/migration/device-to-account   → migrate anon device data
 //
 //   POST   /api/ai/search                     → AI card search (allowlisted users)
+//   POST   /api/ai/chat                       → AI chat with deck ops (allowlisted users)
+//   GET    /api/ai/chat-history/:deck_id      → load saved chat history (authenticated)
+//   PUT    /api/ai/chat-history/:deck_id      → save chat history (authenticated)
+//   DELETE /api/ai/chat-history/:deck_id      → clear chat history (authenticated)
 //   POST   /api/ai/generate-deck              → AI deck generation (allowlisted users)
 //   POST   /api/ai/archetype                  → archetype detection (authenticated users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
@@ -1055,6 +1059,425 @@ app.get('/api/ai/usage', async (c) => {
     requests_this_month: row?.request_count ?? 0,
     ai_enabled:          !!allowed,
   });
+});
+
+// ── AI chat ───────────────────────────────────────────────────────────────────
+
+type ChatMessage = { role: 'user' | 'assistant'; content: string };
+type DeckOp = {
+  op: 'add' | 'remove' | 'move_to_sideboard' | 'set_count';
+  name: string;
+  quantity: number;
+  to_sideboard: boolean;
+  from_sideboard: boolean;
+};
+
+app.post('/api/ai/chat', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI chat' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) {
+    return c.json({ error: 'account has no username' }, 400);
+  }
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI chat is coming soon for your account.' }, 403);
+  }
+
+  // 3. Global daily cap
+  const dayKey = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({
+      error: 'AI chat is temporarily unavailable — daily limit reached. Try again tomorrow.',
+    }, 429);
+  }
+
+  // 4. Per-user monthly cap
+  const month = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({
+      error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.`,
+    }, 429);
+  }
+
+  // 5. Parse body
+  const body = await c.req.json() as {
+    messages?: unknown;
+    deck?: { main?: unknown; sideboard?: unknown };
+    format?: unknown;
+    summary?: unknown;
+  };
+
+  // Validate messages — must end with a user turn, max 20 messages
+  const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+  const messages: ChatMessage[] = rawMessages
+    .filter((m): m is { role: unknown; content: unknown } =>
+      m != null && typeof m === 'object' && 'role' in m && 'content' in m)
+    .map(m => ({
+      role: String(m.role) === 'assistant' ? 'assistant' as const : 'user' as const,
+      content: String(m.content ?? '').slice(0, 2000),
+    }))
+    .filter(m => m.content)
+    .slice(-20);
+
+  if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
+    return c.json({ error: 'messages must end with a user message' }, 400);
+  }
+
+  // Parse deck
+  const rawMain = Array.isArray(body.deck?.main) ? body.deck!.main as unknown[] : [];
+  const main: DeckCard[] = rawMain
+    .filter((e): e is { name: unknown; count: unknown } =>
+      e != null && typeof e === 'object' && 'name' in e)
+    .map(e => ({
+      name: String((e as { name: unknown }).name ?? '').slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 250);
+
+  const rawSide = Array.isArray(body.deck?.sideboard) ? body.deck!.sideboard as unknown[] : [];
+  const sideboard: DeckCard[] = rawSide
+    .filter((e): e is { name: unknown; count: unknown } =>
+      e != null && typeof e === 'object' && 'name' in e)
+    .map(e => ({
+      name: String((e as { name: unknown }).name ?? '').slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 15);
+
+  const format = String(body.format ?? '').trim().toLowerCase().slice(0, 20);
+  const historySummary = body.summary ? String(body.summary).slice(0, 500) : '';
+
+  // 6. Build candidate injection from last user message
+  const lastUserMsg = messages[messages.length - 1].content;
+  const allDeckCards = [...main, ...sideboard];
+  const candidateBlock = await buildCandidateBlock(c.env.DB, lastUserMsg, allDeckCards, format);
+
+  // 7. Build system prompt
+  const deckLines: string[] = [];
+  if (main.length > 0) {
+    const total = main.reduce((s, e) => s + e.count, 0);
+    deckLines.push(`Mainboard (${total} cards): ${main.slice(0, 60).map(e => `${e.count}x ${e.name}`).join(', ')}`);
+  }
+  if (sideboard.length > 0) {
+    const total = sideboard.reduce((s, e) => s + e.count, 0);
+    deckLines.push(`Sideboard (${total} cards): ${sideboard.map(e => `${e.count}x ${e.name}`).join(', ')}`);
+  }
+
+  const systemParts = [
+    'You are a Magic: The Gathering deck-building assistant.',
+    'Help the user build and improve their deck through conversation.',
+    '',
+    'You can:',
+    '- Answer questions about cards, strategy, rules, or the deck.',
+    '- Recommend cards (cards array): suggest cards for the user to browse as a widget. These do NOT mutate the deck.',
+    '- Modify the deck (deck_ops array): add, remove, move, or set counts of cards.',
+    '  ONLY use deck_ops when the user explicitly asks you to change the deck in this exact turn.',
+    '  If the user only asks for suggestions, questions, or analysis — leave deck_ops empty.',
+    '',
+    'deck_ops operations:',
+    '  add: add cards (to_sideboard: false = main, true = sideboard)',
+    '  remove: remove copies (from_sideboard: false = main, true = sideboard)',
+    '  move_to_sideboard: move copies from mainboard to sideboard',
+    '  set_count: set the exact count of a card',
+    '',
+    'Use exact Oracle card names. Respect format legality.',
+  ];
+  if (deckLines.length > 0) systemParts.push('', 'Current deck:', ...deckLines);
+  if (format) systemParts.push('', `Format: ${format}`);
+  if (candidateBlock) systemParts.push(candidateBlock);
+  const systemPrompt = systemParts.join('\n');
+
+  // 8. Build API messages — prepend summary as a system note if present
+  const apiMessages: ChatMessage[] = historySummary
+    ? [
+        {
+          role: 'user' as const,
+          content: `[Context from earlier in this conversation: ${historySummary}]`,
+        },
+        { role: 'assistant' as const, content: 'Understood.' },
+        ...messages,
+      ]
+    : messages;
+
+  // 9. Structured output schema
+  const chatSchema = {
+    type: 'object' as const,
+    properties: {
+      text: {
+        type: 'string' as const,
+        description: 'Your conversational response.',
+      },
+      deck_ops: {
+        type: 'array' as const,
+        description: 'Deck mutations — only when the user asked for changes this turn. Leave empty otherwise.',
+        items: {
+          type: 'object' as const,
+          properties: {
+            op:            { type: 'string'  as const, enum: ['add', 'remove', 'move_to_sideboard', 'set_count'] as const },
+            name:          { type: 'string'  as const, description: 'Exact Oracle card name.' },
+            quantity:      { type: 'integer' as const, minimum: 1, maximum: 4 },
+            to_sideboard:  { type: 'boolean' as const },
+            from_sideboard:{ type: 'boolean' as const },
+          },
+          required: ['op', 'name', 'quantity'] as const,
+          additionalProperties: false as const,
+        },
+      },
+      cards: {
+        type: 'array' as const,
+        description: 'Card recommendations widget (do not mutate the deck).',
+        items: {
+          type: 'object' as const,
+          properties: {
+            name:      { type: 'string' as const, description: 'Exact Oracle card name.' },
+            reasoning: { type: 'string' as const, description: '1-2 sentence explanation.' },
+          },
+          required: ['name', 'reasoning'] as const,
+          additionalProperties: false as const,
+        },
+      },
+    },
+    required: ['text'] as const,
+    additionalProperties: false as const,
+  };
+
+  // 10. Call gateway
+  const aiPayload = {
+    model: AI_MODEL,
+    max_tokens: 4000,
+    system: systemPrompt,
+    output_config: {
+      effort: 'low' as const,
+      format: { type: 'json_schema' as const, schema: chatSchema },
+    },
+    messages: apiMessages,
+  };
+
+  let gatewayRes: Response;
+  try {
+    gatewayRes = await fetch(`${GATEWAY_BASE}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${c.env.GATEWAY_TOKEN}`,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(aiPayload),
+    });
+  } catch (err) {
+    console.error('[AI chat] gateway fetch failed:', err);
+    return c.json({ error: 'AI is temporarily unavailable.' }, 502);
+  }
+
+  if (!gatewayRes.ok) {
+    const errText = await gatewayRes.text().catch(() => '');
+    console.error('[AI chat] gateway error', gatewayRes.status, errText);
+    return c.json({ error: 'AI is temporarily unavailable. Please try again later.' }, 502);
+  }
+
+  let aiBody: {
+    content?: Array<{ type: string; text?: string }>;
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
+  };
+  try {
+    aiBody = await gatewayRes.json();
+  } catch {
+    return c.json({ error: 'AI response was malformed.' }, 502);
+  }
+
+  const textBlock = aiBody.content?.find(b => b.type === 'text');
+  if (!textBlock?.text) {
+    return c.json({ error: 'AI could not generate a response. Try rephrasing.' }, 422);
+  }
+
+  let parsed: { text?: unknown; deck_ops?: unknown; cards?: unknown };
+  try {
+    parsed = JSON.parse(textBlock.text) as typeof parsed;
+  } catch {
+    // Fallback: treat raw text as the response text
+    parsed = { text: textBlock.text };
+  }
+
+  const responseText = String(parsed.text ?? '').trim();
+  if (!responseText) {
+    return c.json({ error: 'AI could not generate a response. Try rephrasing.' }, 422);
+  }
+
+  // Validate deck_ops
+  const rawDeckOps = Array.isArray(parsed.deck_ops) ? parsed.deck_ops : [];
+  const validOps = new Set(['add', 'remove', 'move_to_sideboard', 'set_count']);
+  const deckOps: DeckOp[] = rawDeckOps
+    .filter((op): op is { op: unknown; name: unknown; quantity: unknown } =>
+      op != null && typeof op === 'object' && 'op' in op && 'name' in op && 'quantity' in op)
+    .map(op => ({
+      op: validOps.has(String(op.op)) ? String(op.op) as DeckOp['op'] : 'add',
+      name: String(op.name ?? '').trim(),
+      quantity: Math.max(0, Math.min(4, parseInt(String(op.quantity ?? '1'), 10) || 1)),
+      to_sideboard:   Boolean((op as { to_sideboard?: unknown }).to_sideboard),
+      from_sideboard: Boolean((op as { from_sideboard?: unknown }).from_sideboard),
+    }))
+    .filter(op => op.name)
+    .slice(0, 20);
+
+  // Validate cards
+  const rawCards = Array.isArray(parsed.cards) ? parsed.cards : [];
+  const cards = rawCards
+    .filter((item): item is { name: unknown; reasoning: unknown } =>
+      item != null && typeof item === 'object' && 'name' in item && 'reasoning' in item)
+    .map(item => ({
+      name:      String(item.name ?? '').trim(),
+      reasoning: String(item.reasoning ?? '').trim(),
+    }))
+    .filter(item => item.name)
+    .slice(0, 20);
+
+  // 11. Track usage
+  const usage = aiBody.usage ?? {};
+  const costUsd = computeCostUsd({
+    input_tokens:                usage.input_tokens ?? 0,
+    output_tokens:               usage.output_tokens ?? 0,
+    cache_creation_input_tokens: usage.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     usage.cache_read_input_tokens ?? 0,
+  });
+  const nowMs = Date.now();
+
+  await c.env.DB.prepare(`
+    INSERT INTO ai_usage (username, month, input_tokens, output_tokens,
+      cache_creation_input_tokens, cache_read_input_tokens,
+      cost_usd, request_count, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(username, month) DO UPDATE SET
+      input_tokens                = input_tokens + excluded.input_tokens,
+      output_tokens               = output_tokens + excluded.output_tokens,
+      cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
+      cache_read_input_tokens     = cache_read_input_tokens + excluded.cache_read_input_tokens,
+      cost_usd                    = cost_usd + excluded.cost_usd,
+      request_count               = request_count + 1,
+      updated_at                  = excluded.updated_at
+  `).bind(
+    username, month,
+    usage.input_tokens ?? 0,
+    usage.output_tokens ?? 0,
+    usage.cache_creation_input_tokens ?? 0,
+    usage.cache_read_input_tokens ?? 0,
+    costUsd, nowMs,
+  ).run();
+
+  const newDayTotal = dayTotal + costUsd;
+  await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+
+  const updatedUsage = await c.env.DB.prepare(
+    `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
+
+  console.log(`[AI chat] user=${username} tokens_in=${usage.input_tokens} tokens_out=${usage.output_tokens} cost_usd=${costUsd.toFixed(6)}`);
+
+  return c.json({
+    text: responseText,
+    deck_ops: deckOps,
+    cards,
+    usage: {
+      cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
+      cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? 0) * 1_000_000) / 1_000_000,
+      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      requests_this_month:   updatedUsage?.request_count ?? 1,
+      ai_enabled:            true,
+    },
+  });
+});
+
+// ── AI chat history ───────────────────────────────────────────────────────────
+
+app.get('/api/ai/chat-history/:deck_id', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'not authenticated' }, 401);
+
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  const deckId = c.req.param('deck_id').slice(0, 128);
+  const row = await c.env.DB.prepare(
+    `SELECT messages, summary FROM ai_chat_history WHERE username = ? AND deck_id = ?`
+  ).bind(username, deckId).first<{ messages: string; summary: string | null }>();
+
+  if (!row) return c.json({ messages: [], summary: null });
+
+  try {
+    return c.json({ messages: JSON.parse(row.messages), summary: row.summary ?? null });
+  } catch {
+    return c.json({ messages: [], summary: null });
+  }
+});
+
+app.put('/api/ai/chat-history/:deck_id', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'not authenticated' }, 401);
+
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  const deckId = c.req.param('deck_id').slice(0, 128);
+  const body = await c.req.json() as { messages?: unknown; summary?: unknown };
+
+  const messages = Array.isArray(body.messages)
+    ? body.messages.slice(-20).filter((m): m is { role: unknown; content: unknown } =>
+        m != null && typeof m === 'object')
+    : [];
+  const summary = body.summary ? String(body.summary).slice(0, 500) : null;
+  const nowMs = Date.now();
+
+  await c.env.DB.prepare(`
+    INSERT INTO ai_chat_history (username, deck_id, messages, summary, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(username, deck_id) DO UPDATE SET
+      messages   = excluded.messages,
+      summary    = excluded.summary,
+      updated_at = excluded.updated_at
+  `).bind(username, deckId, JSON.stringify(messages), summary, nowMs).run();
+
+  return c.json({ ok: true });
+});
+
+app.delete('/api/ai/chat-history/:deck_id', async (c) => {
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'not authenticated' }, 401);
+
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  const deckId = c.req.param('deck_id').slice(0, 128);
+  await c.env.DB.prepare(
+    `DELETE FROM ai_chat_history WHERE username = ? AND deck_id = ?`
+  ).bind(username, deckId).run();
+
+  return c.json({ ok: true });
 });
 
 // ── AI deck generation ────────────────────────────────────────────────────────
