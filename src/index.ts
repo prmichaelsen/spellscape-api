@@ -1460,7 +1460,7 @@ app.post('/api/ai/archetype', async (c) => {
     .filter(e => e.name)
     .slice(0, 150);
 
-  if (deck.length < 40) return c.json({ archetype: null }, 200);
+  if (deck.reduce((s, e) => s + e.count, 0) < 40) return c.json({ archetype: null }, 200);
   const format = String(body.format ?? '').trim().toLowerCase().slice(0, 20);
 
   // 5. Compute deck hash and check D1 cache
@@ -1517,12 +1517,17 @@ app.post('/api/ai/archetype', async (c) => {
     : [];
 
   // 7. Insert to D1 cache
-  await c.env.DB.prepare(`
-    INSERT OR REPLACE INTO ai_archetype_cache
-      (deck_hash, archetype, macro_role, summary, key_cards, format, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).bind(hash, result.archetype, result.macro_role ?? '', result.summary ?? '',
-    JSON.stringify(keyCards), format, Date.now()).run();
+  try {
+    await c.env.DB.prepare(`
+      INSERT OR REPLACE INTO ai_archetype_cache
+        (deck_hash, archetype, macro_role, summary, key_cards, format, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(hash, result.archetype, result.macro_role ?? '', result.summary ?? '',
+      JSON.stringify(keyCards), format, Date.now()).run();
+  } catch (insertErr: unknown) {
+    // Log but don't fail — returning the result is more important than caching
+    console.error('[archetype cache insert]', String(insertErr));
+  }
 
   // 8. Record usage
   const aiTokens: AiUsageTokens = {
