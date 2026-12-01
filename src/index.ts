@@ -8,6 +8,9 @@
 //   GET    /decks/:device_id/:deck_id         → get single deck
 //   POST   /decks/:device_id                  → save/update deck
 //   DELETE /decks/:device_id/:deck_id         → delete a deck
+//   PUT    /api/deck/:id/publish              → publish deck as public (auth required)
+//   GET    /api/shared/:username/:slug        → fetch a public deck by vanity URL
+//   GET    /api/shared/recent                 → list recently published public decks
 //   POST   /link/create/:device_id            → generate 6-char link code
 //   POST   /link/join/:device_id              → join via link code
 //
@@ -2259,8 +2262,8 @@ app.get('/decks/:device_id', async (c) => {
   const resolvedId = device?.linked_to ?? deviceId;
 
   const rows = await c.env.DB.prepare(
-    `SELECT id, name, updated_at FROM decks WHERE device_id = ? ORDER BY updated_at DESC LIMIT 100`
-  ).bind(resolvedId).all<{ id: string; name: string; updated_at: number }>();
+    `SELECT id, name, updated_at, is_public, slug FROM decks WHERE device_id = ? ORDER BY updated_at DESC LIMIT 100`
+  ).bind(resolvedId).all<{ id: string; name: string; updated_at: number; is_public: number; slug: string | null }>();
 
   return c.json({ decks: rows.results });
 });
@@ -2331,6 +2334,140 @@ app.delete('/decks/:device_id/:deck_id', async (c) => {
   ).bind(deckId, resolvedId).run();
 
   return c.json({ ok: true });
+});
+
+// ── Deck sharing ──────────────────────────────────────────────────────────────
+
+/** Slugify a deck name for use in a vanity share URL. */
+function slugify(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60) || 'deck';
+}
+
+/** Ensure a slug is unique for a given owner, appending -2, -3, … if needed. */
+async function uniqueSlug(db: D1Database, ownerId: string, base: string, excludeId?: string): Promise<string> {
+  let candidate = base;
+  for (let i = 2; i <= 50; i++) {
+    const existing = await db.prepare(
+      `SELECT id FROM decks WHERE device_id = ? AND slug = ?${excludeId ? ' AND id != ?' : ''}`
+    ).bind(...(excludeId ? [ownerId, candidate, excludeId] : [ownerId, candidate])).first<{ id: string }>();
+    if (!existing) return candidate;
+    candidate = `${base}-${i}`;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+// PUT /api/deck/:id/publish — toggle public + set vanity slug (auth required)
+app.put('/api/deck/:id/publish', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const deckId  = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+
+  const userId   = session.user.id;
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // Verify ownership
+  const deck = await c.env.DB.prepare(
+    `SELECT id, name, is_public, slug FROM decks WHERE id = ? AND device_id = ?`
+  ).bind(deckId, userId).first<{ id: string; name: string; is_public: number; slug: string | null }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+
+  const body    = await c.req.json() as { is_public?: boolean; slug?: string };
+  const isPublic = body.is_public ? 1 : 0;
+
+  let slug: string | null = null;
+  if (isPublic) {
+    const rawSlug = body.slug
+      ? String(body.slug).trim().toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)
+      : slugify(deck.name);
+    slug = await uniqueSlug(c.env.DB, userId, rawSlug || slugify(deck.name), deckId);
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE decks SET is_public = ?, slug = ? WHERE id = ? AND device_id = ?`
+  ).bind(isPublic, slug, deckId, userId).run();
+
+  const shareUrl = isPublic && slug
+    ? `https://prmichaelsen.github.io/spellscape/?share=${encodeURIComponent(username)}/${encodeURIComponent(slug)}`
+    : null;
+
+  return c.json({ ok: true, is_public: isPublic === 1, slug, share_url: shareUrl, username });
+});
+
+// GET /api/shared/:username/:slug — fetch a public deck by vanity URL (no auth)
+app.get('/api/shared/:username/:slug', async (c) => {
+  const username = c.req.param('username');
+  const slug     = c.req.param('slug');
+
+  if (!username || !slug) return c.json({ error: 'invalid params' }, 400);
+
+  const row = await c.env.DB.prepare(`
+    SELECT d.id, d.name, d.text, d.created_at, d.updated_at,
+           COALESCE(u.username, u.name) AS owner_username
+    FROM decks d
+    JOIN user u ON d.device_id = u.id
+    WHERE (u.username = ? OR u.name = ?)
+      AND d.slug = ?
+      AND d.is_public = 1
+    LIMIT 1
+  `).bind(username, username, slug).first<{
+    id: string;
+    name: string;
+    text: string;
+    created_at: number;
+    updated_at: number;
+    owner_username: string | null;
+  }>();
+
+  if (!row) return c.json({ error: 'deck not found or not public' }, 404);
+
+  return c.json({
+    deck: {
+      id: row.id,
+      name: row.name,
+      text: row.text,
+      username: row.owner_username ?? username,
+      slug,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    },
+  });
+});
+
+// GET /api/shared/recent — list recently published decks (no auth)
+app.get('/api/shared/recent', async (c) => {
+  const rows = await c.env.DB.prepare(`
+    SELECT d.id, d.name, d.slug, d.updated_at,
+           COALESCE(u.username, u.name) AS owner_username
+    FROM decks d
+    JOIN user u ON d.device_id = u.id
+    WHERE d.is_public = 1 AND d.slug IS NOT NULL
+    ORDER BY d.updated_at DESC
+    LIMIT 20
+  `).all<{
+    id: string;
+    name: string;
+    slug: string;
+    updated_at: number;
+    owner_username: string | null;
+  }>();
+
+  return c.json({
+    decks: (rows.results ?? []).map(r => ({
+      id: r.id,
+      name: r.name,
+      slug: r.slug,
+      updated_at: r.updated_at,
+      username: r.owner_username ?? 'unknown',
+    })),
+  });
 });
 
 app.post('/link/create/:device_id', async (c) => {
