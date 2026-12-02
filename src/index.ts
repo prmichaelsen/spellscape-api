@@ -86,8 +86,9 @@ const SCRYFALL_DELAY_MS = 75;
 
 // ── Caps ──────────────────────────────────────────────────────────────────────
 const MONTHLY_LIMIT_USD     = 1.00;  // per user per month
-const DAILY_GLOBAL_USD      = 3.00;  // across all users per day
+const DAILY_GLOBAL_USD      = 3.00;  // across all users per day (cost-based)
 const DECK_GEN_DAILY_LIMIT  = 3;     // per-user deck-gen limit per day
+const SEARCH_DAILY_LIMIT    = 10;    // per-user AI search limit per day
 const SIDEBOARD_MAX         = 15;    // max sideboard cards
 const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -837,6 +838,15 @@ app.post('/api/ai/search', async (c) => {
     }, 429);
   }
 
+  // 4b. Per-user daily search limit (10/day)
+  const searchDayKey   = `ai:search:${username}:${currentDate()}`;
+  const searchDayCount = parseInt((await c.env.AI_KV.get(searchDayKey)) ?? '0', 10);
+  if (searchDayCount >= SEARCH_DAILY_LIMIT) {
+    return c.json({
+      error: `AI search limit reached (${SEARCH_DAILY_LIMIT}/day). Try again tomorrow.`,
+    }, 429);
+  }
+
   // 5. Parse request
   const body = await c.req.json() as {
     query?: unknown;
@@ -862,11 +872,36 @@ app.post('/api/ai/search', async (c) => {
   const candidateBlock = await buildCandidateBlock(c.env.DB, query, deck, format);
 
   // 7. Build system prompt and user message
+  //
+  // Quality note: the previous minimal prompt produced poor results on vague
+  // or flavor-driven queries. This expanded prompt adds an MTG glossary and
+  // explicit guidance for metaphor translation so the model maps natural
+  // language to the correct mechanical effects.
   const systemPrompt =
-    'You are a Magic: The Gathering deck-building expert. ' +
-    'The user describes cards they want to find. Recommend up to 20 real MTG cards that fit. ' +
-    'Use exact Oracle card names. Only recommend cards that exist. ' +
-    'Respect the requested format legality. ' +
+    'You are a Magic: The Gathering card search assistant with expert knowledge of ' +
+    'constructed formats, card mechanics, and competitive play.\n\n' +
+    'The user describes cards they want. Return up to 20 real MTG cards that best ' +
+    'match, ranked from most to least relevant.\n\n' +
+    'MTG terminology guide:\n' +
+    '- "cheap" / "low cost" = CMC 1-3\n' +
+    '- "efficient" = high power for low mana cost\n' +
+    '- "removal" / "answer" = destroy, exile, bounce, tap, or shrink effects\n' +
+    '- "draw" / "card advantage" = spells or abilities that draw extra cards\n' +
+    '- "ramp" / "mana acceleration" = produces extra mana or fetches lands ' +
+    '(e.g. Llanowar Elves, Cultivate, Sol Ring)\n' +
+    '- "counter" / "permission" = counterspells or stack interaction\n' +
+    '- "wrath" / "sweeper" = mass removal that destroys or exiles multiple permanents\n' +
+    '- "tutor" = searches your library for a card\n' +
+    '- "flash" = can be cast at instant speed\n' +
+    '- "evasion" = flying, trample, unblockable, etc.\n' +
+    '- "finisher" / "win condition" = high-impact late-game threats\n' +
+    '- "combo piece" = card that wins or generates advantage with specific synergy\n\n' +
+    'If the query uses flavor language or metaphors (e.g. "sneaky one-drops", ' +
+    '"something that punishes greedy mana bases", "value engine"), ' +
+    'interpret it as the closest MTG mechanical equivalent and briefly note your ' +
+    'interpretation in the overall reasoning.\n\n' +
+    'Use exact Oracle card names. Only recommend cards that actually exist in ' +
+    'Magic: The Gathering. Respect format legality. ' +
     'Each card must have a brief (1-2 sentence) reasoning why it fits.';
 
   let userMessage = query;
@@ -1033,6 +1068,9 @@ app.post('/api/ai/search', async (c) => {
   const newDayTotal = dayTotal + costUsd;
   await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
 
+  // Increment per-user daily search counter
+  await c.env.AI_KV.put(searchDayKey, String(searchDayCount + 1), { expirationTtl: 86400 * 2 });
+
   // Fetch updated monthly usage for the response
   const updatedUsage = await c.env.DB.prepare(
     `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
@@ -1046,6 +1084,8 @@ app.post('/api/ai/search', async (c) => {
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
       monthly_limit_usd:     MONTHLY_LIMIT_USD,
       requests_this_month:   updatedUsage?.request_count ?? 1,
+      searches_today:        searchDayCount + 1,
+      search_daily_limit:    SEARCH_DAILY_LIMIT,
     },
   });
 });
