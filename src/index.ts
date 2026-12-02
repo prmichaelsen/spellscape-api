@@ -2463,12 +2463,15 @@ app.get('/api/shared/:username/:slug', async (c) => {
 
   const row = await c.env.DB.prepare(`
     SELECT d.id, d.name, d.text, d.created_at, d.updated_at,
-           COALESCE(u.username, u.name) AS owner_username
+           COALESCE(u.username, u.name) AS owner_username,
+           COUNT(l.device_id) AS like_count
     FROM decks d
     JOIN user u ON d.device_id = u.id
+    LEFT JOIN deck_likes l ON l.deck_id = d.id
     WHERE (u.username = ? OR u.name = ?)
       AND d.slug = ?
       AND d.is_public = 1
+    GROUP BY d.id
     LIMIT 1
   `).bind(username, username, slug).first<{
     id: string;
@@ -2477,6 +2480,7 @@ app.get('/api/shared/:username/:slug', async (c) => {
     created_at: number;
     updated_at: number;
     owner_username: string | null;
+    like_count: number;
   }>();
 
   if (!row) return c.json({ error: 'deck not found or not public' }, 404);
@@ -2490,6 +2494,7 @@ app.get('/api/shared/:username/:slug', async (c) => {
       slug,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      like_count: row.like_count ?? 0,
     },
   });
 });
@@ -2498,10 +2503,13 @@ app.get('/api/shared/:username/:slug', async (c) => {
 app.get('/api/shared/recent', async (c) => {
   const rows = await c.env.DB.prepare(`
     SELECT d.id, d.name, d.slug, d.updated_at,
-           COALESCE(u.username, u.name) AS owner_username
+           COALESCE(u.username, u.name) AS owner_username,
+           COUNT(l.device_id) AS like_count
     FROM decks d
     JOIN user u ON d.device_id = u.id
+    LEFT JOIN deck_likes l ON l.deck_id = d.id
     WHERE d.is_public = 1 AND d.slug IS NOT NULL
+    GROUP BY d.id
     ORDER BY d.updated_at DESC
     LIMIT 20
   `).all<{
@@ -2510,6 +2518,7 @@ app.get('/api/shared/recent', async (c) => {
     slug: string;
     updated_at: number;
     owner_username: string | null;
+    like_count: number;
   }>();
 
   return c.json({
@@ -2519,7 +2528,67 @@ app.get('/api/shared/recent', async (c) => {
       slug: r.slug,
       updated_at: r.updated_at,
       username: r.owner_username ?? 'unknown',
+      like_count: r.like_count ?? 0,
     })),
+  });
+});
+
+// POST /api/shared/:username/:slug/like — toggle like on a public deck (no auth required)
+// Body: { device_id: string }
+// Returns: { liked: boolean, like_count: number }
+app.post('/api/shared/:username/:slug/like', async (c) => {
+  const username = c.req.param('username');
+  const slug     = c.req.param('slug');
+
+  if (!username || !slug) return c.json({ error: 'invalid params' }, 400);
+
+  let body: { device_id?: string } = {};
+  try { body = await c.req.json(); } catch (e) { /* missing body */ }
+
+  const deviceId = body.device_id;
+  if (!deviceId || typeof deviceId !== 'string' || !/^[0-9a-f]{16}$/.test(deviceId)) {
+    return c.json({ error: 'device_id required (16-char hex)' }, 400);
+  }
+
+  // Look up the deck (must be public)
+  const deck = await c.env.DB.prepare(`
+    SELECT d.id FROM decks d
+    JOIN user u ON d.device_id = u.id
+    WHERE (u.username = ? OR u.name = ?)
+      AND d.slug = ?
+      AND d.is_public = 1
+    LIMIT 1
+  `).bind(username, username, slug).first<{ id: string }>();
+
+  if (!deck) return c.json({ error: 'deck not found or not public' }, 404);
+
+  const deckId = deck.id;
+
+  // Check if already liked
+  const existing = await c.env.DB.prepare(
+    `SELECT 1 FROM deck_likes WHERE deck_id = ? AND device_id = ? LIMIT 1`
+  ).bind(deckId, deviceId).first();
+
+  if (existing) {
+    // Unlike
+    await c.env.DB.prepare(
+      `DELETE FROM deck_likes WHERE deck_id = ? AND device_id = ?`
+    ).bind(deckId, deviceId).run();
+  } else {
+    // Like
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO deck_likes(deck_id, device_id) VALUES(?, ?)`
+    ).bind(deckId, deviceId).run();
+  }
+
+  // Count current likes
+  const countRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM deck_likes WHERE deck_id = ?`
+  ).bind(deckId).first<{ n: number }>();
+
+  return c.json({
+    liked: !existing,
+    like_count: countRow?.n ?? 0,
   });
 });
 
