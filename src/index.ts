@@ -1348,7 +1348,7 @@ app.post('/api/ai/chat', async (c) => {
 
   // Validate cards
   const rawCards = Array.isArray(parsed.cards) ? parsed.cards : [];
-  const cards = rawCards
+  let cards = rawCards
     .filter((item): item is { name: unknown; reasoning: unknown } =>
       item != null && typeof item === 'object' && 'name' in item && 'reasoning' in item)
     .map(item => ({
@@ -1357,6 +1357,58 @@ app.post('/api/ai/chat', async (c) => {
     }))
     .filter(item => item.name)
     .slice(0, 20);
+
+  // 10b. Server-side legality filtering (primary gate for card recommendations
+  //      and add ops). Only runs when the client sent a non-empty format and the
+  //      format is not 'any'. Cards/ops that fail are stripped here; the client
+  //      shows a notice from the hidden_cards field in the response.
+  let hiddenCards: Array<{ name: string; reasoning: string }> = [];
+  let filteredDeckOps = deckOps;
+
+  if (format && format !== 'any') {
+    // Check card recommendations
+    if (cards.length > 0) {
+      const legalityMap = await lookupCardLegalities(c.env.DB, cards.map(c => c.name));
+      const legal: typeof cards = [];
+      const hidden: typeof cards = [];
+      for (const card of cards) {
+        const leg = legalityMap.get(card.name);
+        // If card is not in cache, pass it through (don't block unknown cards)
+        if (!leg) { legal.push(card); continue; }
+        const status = leg[format];
+        if (status === 'legal' || status === 'restricted') {
+          legal.push(card);
+        } else {
+          hidden.push(card);
+        }
+      }
+      cards = legal;
+      hiddenCards = hidden;
+    }
+
+    // Check deck ops: refuse 'add' ops for illegal cards
+    if (deckOps.length > 0) {
+      const addOps = deckOps.filter(op => op.op === 'add' || op.op === 'set_count');
+      if (addOps.length > 0) {
+        const addOpLegalityMap = await lookupCardLegalities(
+          c.env.DB, addOps.map(op => op.name),
+        );
+        const legalOpNames = new Set<string>();
+        for (const op of addOps) {
+          const leg = addOpLegalityMap.get(op.name);
+          if (!leg) { legalOpNames.add(op.name); continue; } // unknown: pass through
+          const status = leg[format];
+          if (status === 'legal' || status === 'restricted') legalOpNames.add(op.name);
+        }
+        filteredDeckOps = deckOps.filter(op => {
+          if (op.op === 'add' || op.op === 'set_count') {
+            return legalOpNames.has(op.name);
+          }
+          return true; // remove / move ops: always keep
+        });
+      }
+    }
+  }
 
   // 11. Track usage
   const usage = aiBody.usage ?? {};
@@ -1401,8 +1453,9 @@ app.post('/api/ai/chat', async (c) => {
 
   return c.json({
     text: responseText,
-    deck_ops: deckOps,
+    deck_ops: filteredDeckOps,
     cards,
+    hidden_cards: hiddenCards,
     usage: {
       cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? 0) * 1_000_000) / 1_000_000,
