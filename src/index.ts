@@ -117,7 +117,7 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', cors({
   origin: (origin) => ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0],
-  allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowHeaders: ['Content-Type', 'Authorization', 'Cookie'],
   exposeHeaders: ['Set-Cookie'],
   credentials: true,
@@ -148,6 +148,24 @@ function isValidDeviceId(id: unknown): id is string {
 function isValidUuid(id: unknown): id is string {
   return typeof id === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+}
+
+/**
+ * When a deck_id is a UUID, verify it belongs to the authenticated user.
+ * Content-hash and timestamp-based IDs (non-UUID) are automatically allowed —
+ * they're keyed by username in ai_chat_history, so privacy is enforced by username.
+ * Returns true when ownership is confirmed or deck_id is not a UUID.
+ */
+async function verifyDeckOwnership(
+  db: D1Database,
+  userId: string,
+  deckId: string,
+): Promise<boolean> {
+  if (!isValidUuid(deckId)) return true;
+  const row = await db.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`
+  ).bind(deckId, userId).first<{ id: string }>();
+  return !!row;
 }
 
 function genUuid(): string {
@@ -1477,6 +1495,11 @@ app.get('/api/ai/chat-history/:deck_id', async (c) => {
   if (!username) return c.json({ error: 'account has no username' }, 400);
 
   const deckId = c.req.param('deck_id').slice(0, 128);
+
+  // If deck_id is a UUID, verify this deck belongs to the signed-in user.
+  const owned = await verifyDeckOwnership(c.env.DB, session.user.id, deckId);
+  if (!owned) return c.json({ error: 'deck not found' }, 404);
+
   const row = await c.env.DB.prepare(
     `SELECT messages, summary FROM ai_chat_history WHERE username = ? AND deck_id = ?`
   ).bind(username, deckId).first<{ messages: string; summary: string | null }>();
@@ -1499,6 +1522,11 @@ app.put('/api/ai/chat-history/:deck_id', async (c) => {
   if (!username) return c.json({ error: 'account has no username' }, 400);
 
   const deckId = c.req.param('deck_id').slice(0, 128);
+
+  // If deck_id is a UUID, verify this deck belongs to the signed-in user.
+  const owned = await verifyDeckOwnership(c.env.DB, session.user.id, deckId);
+  if (!owned) return c.json({ error: 'deck not found' }, 404);
+
   const body = await c.req.json() as { messages?: unknown; summary?: unknown };
 
   const messages = Array.isArray(body.messages)
@@ -1529,6 +1557,11 @@ app.delete('/api/ai/chat-history/:deck_id', async (c) => {
   if (!username) return c.json({ error: 'account has no username' }, 400);
 
   const deckId = c.req.param('deck_id').slice(0, 128);
+
+  // If deck_id is a UUID, verify this deck belongs to the signed-in user.
+  const owned = await verifyDeckOwnership(c.env.DB, session.user.id, deckId);
+  if (!owned) return c.json({ error: 'deck not found' }, 404);
+
   await c.env.DB.prepare(
     `DELETE FROM ai_chat_history WHERE username = ? AND deck_id = ?`
   ).bind(username, deckId).run();
