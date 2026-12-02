@@ -2500,7 +2500,13 @@ app.get('/api/shared/:username/:slug', async (c) => {
 });
 
 // GET /api/shared/recent — list recently published decks (no auth)
+// ?sort=recent (default) | likes — controls ordering
 app.get('/api/shared/recent', async (c) => {
+  const sortParam = c.req.query('sort') ?? 'recent';
+  const orderBy = sortParam === 'likes'
+    ? 'like_count DESC, d.updated_at DESC'
+    : 'd.updated_at DESC';
+
   const rows = await c.env.DB.prepare(`
     SELECT d.id, d.name, d.slug, d.updated_at,
            COALESCE(u.username, u.name) AS owner_username,
@@ -2510,7 +2516,7 @@ app.get('/api/shared/recent', async (c) => {
     LEFT JOIN deck_likes l ON l.deck_id = d.id
     WHERE d.is_public = 1 AND d.slug IS NOT NULL
     GROUP BY d.id
-    ORDER BY d.updated_at DESC
+    ORDER BY ${orderBy}
     LIMIT 20
   `).all<{
     id: string;
