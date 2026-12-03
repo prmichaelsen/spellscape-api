@@ -30,6 +30,7 @@
 //   DELETE /api/ai/chat-history/:deck_id      → clear chat history (authenticated)
 //   POST   /api/ai/generate-deck              → AI deck generation (allowlisted users)
 //   POST   /api/ai/archetype                  → archetype detection (authenticated users)
+//   POST   /api/ai/explain                    → explain a card in deck context (allowlisted users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
 //
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
@@ -89,6 +90,7 @@ const MONTHLY_LIMIT_USD     = 1.00;  // per user per month
 const DAILY_GLOBAL_USD      = 3.00;  // across all users per day (cost-based)
 const DECK_GEN_DAILY_LIMIT  = 3;     // per-user deck-gen limit per day
 const SEARCH_DAILY_LIMIT    = 10;    // per-user AI search limit per day
+const EXPLAIN_DAILY_LIMIT   = 20;    // per-user explain limit per day
 const SIDEBOARD_MAX         = 15;    // max sideboard cards
 const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -2101,6 +2103,129 @@ app.post('/api/ai/archetype', async (c) => {
     summary:    result.summary    ?? '',
     key_cards:  keyCards,
   });
+});
+
+// ── AI explain (card in deck context) ────────────────────────────────────────
+
+app.post('/api/ai/explain', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI explain' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI features are coming soon for your account.' }, 403);
+  }
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
+  }
+
+  // 4. Monthly per-user cap
+  const month = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
+  }
+
+  // 5. Per-user daily explain limit
+  const explainDayKey   = `ai:explain:${username}:${currentDate()}`;
+  const explainDayCount = parseInt((await c.env.AI_KV.get(explainDayKey)) ?? '0', 10);
+  if (explainDayCount >= EXPLAIN_DAILY_LIMIT) {
+    return c.json({ error: `Explain limit reached (${EXPLAIN_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
+  }
+
+  // 6. Parse request
+  const body = await c.req.json() as {
+    card_name?: unknown;
+    deck?:      unknown;
+    archetype?: unknown;
+  };
+  const cardName = String(body.card_name ?? '').trim().slice(0, 100);
+  if (!cardName) return c.json({ error: 'card_name is required' }, 400);
+
+  const rawDeck = Array.isArray(body.deck) ? body.deck : [];
+  const deck: Array<{ name: string; count: number }> = rawDeck
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({
+      name:  String((e as { name?: unknown }).name  ?? '').trim().slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 100);
+
+  const archetype = String(body.archetype ?? '').trim().slice(0, 80);
+
+  // 7. Build prompt
+  const systemPrompt =
+    'You are a Magic: The Gathering expert. Explain a specific card\'s role in ' +
+    'a deck concisely. Focus on what the card does mechanically, why it fits ' +
+    'the deck\'s strategy, and when to play it. 2-3 sentences maximum. ' +
+    'Be specific and practical, not generic.';
+
+  let userMsg = `Card: ${cardName}`;
+  if (archetype) {
+    userMsg += `\nDeck archetype: ${archetype}`;
+  }
+  if (deck.length > 0) {
+    const deckSummary = deck.slice(0, 60).map(e => `${e.count}x ${e.name}`).join(', ');
+    userMsg += `\nDeck: ${deckSummary}`;
+  }
+  userMsg += '\n\nExplain this card\'s role in this deck in 2-3 sentences.';
+
+  // 8. Call AI
+  const explainSchema = {
+    type: 'object' as const,
+    properties: {
+      explanation: { type: 'string' as const, description: 'Card role explanation (2-3 sentences).' },
+    },
+    required: ['explanation'] as const,
+    additionalProperties: false as const,
+  };
+
+  const { result, tokens } = await callGatewayStructured<{ explanation: string }>(
+    c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, explainSchema, 300,
+  );
+
+  if (!result?.explanation) {
+    return c.json({ error: 'AI did not return an explanation. Try again.' }, 500);
+  }
+
+  // 9. Record usage
+  const aiTokens: AiUsageTokens = {
+    input_tokens:                tokens.input_tokens                ?? 0,
+    output_tokens:               tokens.output_tokens               ?? 0,
+    cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
+  };
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal);
+
+  // Increment daily explain counter
+  await c.env.AI_KV.put(explainDayKey, String(explainDayCount + 1), { expirationTtl: 86400 * 2 });
+
+  console.log(
+    `[AI explain] user=${username} card="${cardName}" ` +
+    `input=${aiTokens.input_tokens} output=${aiTokens.output_tokens}`,
+  );
+
+  return c.json({ explanation: result.explanation });
 });
 
 // ── Admin: allowlist management ───────────────────────────────────────────────
