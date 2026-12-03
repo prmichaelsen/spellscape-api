@@ -407,8 +407,16 @@ app.post('/api/passkey/auth-options', async (c) => {
 
 // Verify passkey and issue a better-auth session for the matched user.
 app.post('/api/passkey/authenticate', async (c) => {
-  const body = await c.req.json();
-  const result = await handleAuthenticate(c.env.DB, c.env, body);
+  let body: { credential?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Request body must be valid JSON' }, 400);
+  }
+  if (!body?.credential || typeof body.credential !== 'object') {
+    return c.json({ error: 'credential is required' }, 400);
+  }
+  const result = await handleAuthenticate(c.env.DB, c.env, body as Parameters<typeof handleAuthenticate>[2]);
 
   if (result instanceof Response) return result;
 
