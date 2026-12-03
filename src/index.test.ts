@@ -96,3 +96,67 @@ describe('AI request payload — no forbidden tool_choice', () => {
     ).toContain('json_schema');
   });
 });
+
+// ── ai_unlimited flag ──────────────────────────────────────────────────────────
+//
+// The ai_unlimited flag allows per-user bypass of all AI caps:
+//   - global daily cost cap (DAILY_GLOBAL_USD)
+//   - per-user monthly cost cap (MONTHLY_LIMIT_USD)
+//   - per-user daily action limits (search, deck-gen, explain)
+//
+// Unlimited users' spending must NOT count toward the global daily KV cap
+// so other users cannot be blocked by their activity.
+
+describe('ai_unlimited flag — cap bypass for flagged users', () => {
+  it('defines getUserAiUnlimited helper', () => {
+    expect(src).toContain('getUserAiUnlimited');
+  });
+
+  it('checks isUnlimited before global daily cap in /api/ai/search', () => {
+    expect(src).toContain('!isUnlimited && dayTotal >= DAILY_GLOBAL_USD');
+  });
+
+  it('checks isUnlimited before monthly cap in /api/ai/search', () => {
+    expect(src).toContain('!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD');
+  });
+
+  it('checks isUnlimited before per-user daily search limit', () => {
+    expect(src).toContain('!isUnlimited && searchDayCount >= SEARCH_DAILY_LIMIT');
+  });
+
+  it('checks isUnlimited before deck-gen daily limit', () => {
+    expect(src).toContain('!isUnlimited && deckGenCount >= DECK_GEN_DAILY_LIMIT');
+  });
+
+  it('checks isUnlimited before explain daily limit', () => {
+    expect(src).toContain('!isUnlimited && explainDayCount >= EXPLAIN_DAILY_LIMIT');
+  });
+
+  it('skips global KV cap update for unlimited users (guarded by !isUnlimited)', () => {
+    // The global daily KV write must be guarded so unlimited users do not
+    // consume the shared budget for other users.
+    expect(src).toContain('if (!isUnlimited) {');
+    expect(src).toContain("await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });");
+  });
+
+  it('recordAiUsage accepts skipGlobalCap parameter and conditionally skips KV write', () => {
+    expect(src).toContain('skipGlobalCap = false');
+    expect(src).toContain('if (!skipGlobalCap)');
+  });
+
+  it('recordAiUsage is called with isUnlimited as skipGlobalCap for deck-gen', () => {
+    expect(src).toContain('isUnlimited,\n  );');
+  });
+
+  it('recordAiUsage is called with isUnlimited as skipGlobalCap for archetype and explain', () => {
+    expect(src).toContain('dayTotal, isUnlimited)');
+  });
+
+  it('/api/ai/usage exposes ai_unlimited field', () => {
+    expect(src).toContain('ai_unlimited:        isUnlimited,');
+  });
+
+  it('/api/ai/usage returns null monthly_limit_usd for unlimited users', () => {
+    expect(src).toContain('isUnlimited ? null : MONTHLY_LIMIT_USD,');
+  });
+});

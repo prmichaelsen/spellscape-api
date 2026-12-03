@@ -207,6 +207,21 @@ function computeCostUsd(usage: {
   );
 }
 
+// ── AI unlimited flag ─────────────────────────────────────────────────────────
+
+/**
+ * Returns true when the user has ai_unlimited = 1 in the user table.
+ * Unlimited users skip all per-user and global AI caps; their usage
+ * is still logged to ai_usage but does NOT increment the global daily
+ * KV cap, so other users' budgets are unaffected.
+ */
+async function getUserAiUnlimited(db: D1Database, username: string): Promise<boolean> {
+  const row = await db.prepare(
+    `SELECT ai_unlimited FROM user WHERE username = ?`
+  ).bind(username).first<{ ai_unlimited: number }>();
+  return (row?.ai_unlimited ?? 0) === 1;
+}
+
 // ── AI shared types + helpers ─────────────────────────────────────────────────
 
 type AiUsageTokens = {
@@ -828,10 +843,13 @@ app.post('/api/ai/search', async (c) => {
     return c.json({ error: 'AI search is coming soon for your account.' }, 403);
   }
 
+  // Check unlimited flag — skips all caps when set
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   // 3. Check global daily cap (KV)
   const dayKey = `ai:daily:${currentDate()}`;
   const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
-  if (dayTotal >= DAILY_GLOBAL_USD) {
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
     return c.json({
       error: 'AI search is temporarily unavailable — daily limit reached. Try again tomorrow.',
     }, 429);
@@ -842,7 +860,7 @@ app.post('/api/ai/search', async (c) => {
   const userUsage = await c.env.DB.prepare(
     `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
   ).bind(username, month).first<{ cost_usd: number; request_count: number }>();
-  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
     return c.json({
       error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.`,
     }, 429);
@@ -851,7 +869,7 @@ app.post('/api/ai/search', async (c) => {
   // 4b. Per-user daily search limit (10/day)
   const searchDayKey   = `ai:search:${username}:${currentDate()}`;
   const searchDayCount = parseInt((await c.env.AI_KV.get(searchDayKey)) ?? '0', 10);
-  if (searchDayCount >= SEARCH_DAILY_LIMIT) {
+  if (!isUnlimited && searchDayCount >= SEARCH_DAILY_LIMIT) {
     return c.json({
       error: `AI search limit reached (${SEARCH_DAILY_LIMIT}/day). Try again tomorrow.`,
     }, 429);
@@ -1074,9 +1092,11 @@ app.post('/api/ai/search', async (c) => {
     costUsd, nowMs,
   ).run();
 
-  // Update global daily cap in KV (best-effort)
+  // Update global daily cap in KV (best-effort; skip for unlimited users)
   const newDayTotal = dayTotal + costUsd;
-  await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+  if (!isUnlimited) {
+    await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+  }
 
   // Increment per-user daily search counter
   await c.env.AI_KV.put(searchDayKey, String(searchDayCount + 1), { expirationTtl: 86400 * 2 });
@@ -1092,10 +1112,11 @@ app.post('/api/ai/search', async (c) => {
     usage: {
       cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
-      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      monthly_limit_usd:     isUnlimited ? null : MONTHLY_LIMIT_USD,
       requests_this_month:   updatedUsage?.request_count ?? 1,
       searches_today:        searchDayCount + 1,
-      search_daily_limit:    SEARCH_DAILY_LIMIT,
+      search_daily_limit:    isUnlimited ? null : SEARCH_DAILY_LIMIT,
+      ai_unlimited:          isUnlimited,
     },
   });
 });
@@ -1122,13 +1143,16 @@ app.get('/api/ai/usage', async (c) => {
     `SELECT 1 FROM ai_allowlist WHERE username = ?`
   ).bind(username).first();
 
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   return c.json({
     username,
     month,
     cost_usd_this_month: Math.round((row?.cost_usd ?? 0) * 1_000_000) / 1_000_000,
-    monthly_limit_usd:   MONTHLY_LIMIT_USD,
+    monthly_limit_usd:   isUnlimited ? null : MONTHLY_LIMIT_USD,
     requests_this_month: row?.request_count ?? 0,
     ai_enabled:          !!allowed,
+    ai_unlimited:        isUnlimited,
   });
 });
 
@@ -1167,10 +1191,13 @@ app.post('/api/ai/chat', async (c) => {
     return c.json({ error: 'AI chat is coming soon for your account.' }, 403);
   }
 
+  // Check unlimited flag — skips all caps when set
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   // 3. Global daily cap
   const dayKey = `ai:daily:${currentDate()}`;
   const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
-  if (dayTotal >= DAILY_GLOBAL_USD) {
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
     return c.json({
       error: 'AI chat is temporarily unavailable — daily limit reached. Try again tomorrow.',
     }, 429);
@@ -1181,7 +1208,7 @@ app.post('/api/ai/chat', async (c) => {
   const userUsage = await c.env.DB.prepare(
     `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
   ).bind(username, month).first<{ cost_usd: number }>();
-  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
     return c.json({
       error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.`,
     }, 429);
@@ -1511,7 +1538,9 @@ app.post('/api/ai/chat', async (c) => {
   ).run();
 
   const newDayTotal = dayTotal + costUsd;
-  await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+  if (!isUnlimited) {
+    await c.env.AI_KV.put(dayKey, String(newDayTotal), { expirationTtl: 86400 * 2 });
+  }
 
   const updatedUsage = await c.env.DB.prepare(
     `SELECT cost_usd, request_count FROM ai_usage WHERE username = ? AND month = ?`
@@ -1527,9 +1556,10 @@ app.post('/api/ai/chat', async (c) => {
     usage: {
       cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? 0) * 1_000_000) / 1_000_000,
-      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      monthly_limit_usd:     isUnlimited ? null : MONTHLY_LIMIT_USD,
       requests_this_month:   updatedUsage?.request_count ?? 1,
       ai_enabled:            true,
+      ai_unlimited:          isUnlimited,
     },
   });
 });
@@ -1632,13 +1662,18 @@ type GenDeckResult = {
   key_cards: string[];
 };
 
-/** Persist AI usage tokens to D1 and global KV cap. Returns updated monthly cost. */
+/**
+ * Persist AI usage tokens to D1 and global KV cap. Returns updated monthly cost.
+ * Pass skipGlobalCap=true for ai_unlimited users so their spending does not
+ * consume the shared daily budget for other users.
+ */
 async function recordAiUsage(
   db: D1Database,
   kv: KVNamespace,
   username: string,
   tokens: AiUsageTokens,
   existingDayTotal: number,
+  skipGlobalCap = false,
 ): Promise<number> {
   const month = currentMonth();
   const costUsd = computeCostUsd(tokens);
@@ -1665,7 +1700,9 @@ async function recordAiUsage(
   ).run();
 
   const dayKey = `ai:daily:${currentDate()}`;
-  await kv.put(dayKey, String(existingDayTotal + costUsd), { expirationTtl: 86400 * 2 });
+  if (!skipGlobalCap) {
+    await kv.put(dayKey, String(existingDayTotal + costUsd), { expirationTtl: 86400 * 2 });
+  }
 
   return costUsd;
 }
@@ -1688,10 +1725,13 @@ app.post('/api/ai/generate-deck', async (c) => {
   ).bind(username).first();
   if (!allowed) return c.json({ error: 'AI deck generation is coming soon for your account.' }, 403);
 
+  // Check unlimited flag — skips all caps when set
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   // 3. Global daily cap
   const dayKey   = `ai:daily:${currentDate()}`;
   const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
-  if (dayTotal >= DAILY_GLOBAL_USD) {
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
     return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
   }
 
@@ -1700,14 +1740,14 @@ app.post('/api/ai/generate-deck', async (c) => {
   const userUsage = await c.env.DB.prepare(
     `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
   ).bind(username, month).first<{ cost_usd: number }>();
-  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
     return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
   }
 
   // 5. Per-user daily deck-gen limit
   const deckGenKey   = `ai:deck-gen:${username}:${currentDate()}`;
   const deckGenCount = parseInt((await c.env.AI_KV.get(deckGenKey)) ?? '0', 10);
-  if (deckGenCount >= DECK_GEN_DAILY_LIMIT) {
+  if (!isUnlimited && deckGenCount >= DECK_GEN_DAILY_LIMIT) {
     return c.json({ error: `Deck generation limit reached (${DECK_GEN_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
   }
 
@@ -1939,7 +1979,9 @@ app.post('/api/ai/generate-deck', async (c) => {
   }
 
   // 13. Record usage + deck-gen count
-  const costUsd = await recordAiUsage(c.env.DB, c.env.AI_KV, username, totalTokens, dayTotal);
+  const costUsd = await recordAiUsage(
+    c.env.DB, c.env.AI_KV, username, totalTokens, dayTotal, isUnlimited,
+  );
   await c.env.AI_KV.put(deckGenKey, String(deckGenCount + 1), { expirationTtl: 86400 * 2 });
 
   // 14. Fetch updated monthly usage for response
@@ -1964,8 +2006,9 @@ app.post('/api/ai/generate-deck', async (c) => {
     usage: {
       cost_usd_this_request: Math.round(costUsd * 1_000_000) / 1_000_000,
       cost_usd_this_month:   Math.round((updatedUsage?.cost_usd ?? costUsd) * 1_000_000) / 1_000_000,
-      monthly_limit_usd:     MONTHLY_LIMIT_USD,
+      monthly_limit_usd:     isUnlimited ? null : MONTHLY_LIMIT_USD,
       requests_this_month:   updatedUsage?.request_count ?? 1,
+      ai_unlimited:          isUnlimited,
     },
   });
 });
@@ -1991,19 +2034,22 @@ app.post('/api/ai/archetype', async (c) => {
   const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
   if (!username) return c.json({ archetype: null }, 401);
 
+  // Check unlimited flag — skips all caps when set
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   // 2. Check monthly budget (over-budget users silently get nothing)
   const month     = currentMonth();
   const userUsage = await c.env.DB.prepare(
     `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
   ).bind(username, month).first<{ cost_usd: number }>();
-  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
     return c.json({ archetype: null }, 200);
   }
 
   // 3. Global daily cap
   const dayKey   = `ai:daily:${currentDate()}`;
   const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
-  if (dayTotal >= DAILY_GLOBAL_USD) {
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
     return c.json({ archetype: null }, 200);
   }
 
@@ -2098,7 +2144,7 @@ app.post('/api/ai/archetype', async (c) => {
     cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
     cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
   };
-  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal);
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal, isUnlimited);
 
   console.log(
     `[AI archetype] user=${username} hash=${hash} ` +
@@ -2137,10 +2183,13 @@ app.post('/api/ai/explain', async (c) => {
     return c.json({ error: 'AI features are coming soon for your account.' }, 403);
   }
 
+  // Check unlimited flag — skips all caps when set
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
   // 3. Global daily cap
   const dayKey   = `ai:daily:${currentDate()}`;
   const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
-  if (dayTotal >= DAILY_GLOBAL_USD) {
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
     return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
   }
 
@@ -2149,14 +2198,14 @@ app.post('/api/ai/explain', async (c) => {
   const userUsage = await c.env.DB.prepare(
     `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
   ).bind(username, month).first<{ cost_usd: number }>();
-  if ((userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
     return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
   }
 
   // 5. Per-user daily explain limit
   const explainDayKey   = `ai:explain:${username}:${currentDate()}`;
   const explainDayCount = parseInt((await c.env.AI_KV.get(explainDayKey)) ?? '0', 10);
-  if (explainDayCount >= EXPLAIN_DAILY_LIMIT) {
+  if (!isUnlimited && explainDayCount >= EXPLAIN_DAILY_LIMIT) {
     return c.json({ error: `Explain limit reached (${EXPLAIN_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
   }
 
@@ -2223,7 +2272,7 @@ app.post('/api/ai/explain', async (c) => {
     cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
     cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
   };
-  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal);
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal, isUnlimited);
 
   // Increment daily explain counter
   await c.env.AI_KV.put(explainDayKey, String(explainDayCount + 1), { expirationTtl: 86400 * 2 });
