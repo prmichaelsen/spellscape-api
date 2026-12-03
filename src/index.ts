@@ -2443,6 +2443,190 @@ app.get('/api/meta/decklists', async (c) => {
   });
 });
 
+// ── Authenticated cloud deck CRUD (/api/decks) ───────────────────────────────
+
+/**
+ * Count total mainboard + commander cards from an Arena decklist string.
+ * Skips the Sideboard section.
+ */
+function countMainboardCards(deckText: string): number {
+  let count = 0;
+  let inMain = false;
+  for (const raw of deckText.split('\n')) {
+    const t = raw.trim();
+    if (!t) { inMain = false; continue; }
+    if (t === 'Deck' || t === 'Commander') { inMain = true; continue; }
+    if (t === 'Sideboard') { inMain = false; continue; }
+    if (!inMain) continue;
+    const m = t.match(/^(\d+)\s+/);
+    if (m) count += parseInt(m[1], 10);
+  }
+  return count;
+}
+
+type DeckDbRow = {
+  id: string;
+  name: string;
+  text: string;
+  format: string | null;
+  colors: string | null;
+  card_count: number;
+  created_at: number;
+  updated_at: number;
+  is_public: number;
+};
+
+/** Convert a D1 deck row to the shape the desktop/cloud API clients expect. */
+function deckRow2Api(row: DeckDbRow) {
+  let colors: string[] = [];
+  try { colors = JSON.parse(row.colors ?? '[]'); } catch { /* ignore */ }
+  return {
+    id:         row.id,
+    name:       row.name,
+    decklist:   row.text,
+    format:     row.format ?? '',
+    colors,
+    card_count: row.card_count,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    is_public:  row.is_public ?? 0,
+  };
+}
+
+// GET /api/decks — list all cloud decks for the authenticated user
+app.get('/api/decks', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const userId = session.user.id;
+  const rows   = await c.env.DB.prepare(
+    `SELECT id, name, text, format, colors, card_count, created_at, updated_at, is_public
+       FROM decks
+      WHERE device_id = ?
+      ORDER BY updated_at DESC
+      LIMIT 500`,
+  ).bind(userId).all<DeckDbRow>();
+
+  return c.json({ decks: (rows.results ?? []).map(deckRow2Api) });
+});
+
+// POST /api/decks — create a new cloud deck
+app.post('/api/decks', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const userId = session.user.id;
+  const body   = await c.req.json().catch(() => ({})) as {
+    name?: unknown; decklist?: unknown; format?: unknown; colors?: unknown;
+  };
+
+  const name     = String(body.name ?? '').trim().slice(0, 200) || 'Untitled';
+  const text     = String(body.decklist ?? 'Deck\n').trim().slice(0, 200000);
+  const format   = String(body.format   ?? '').trim().toLowerCase().slice(0, 30);
+  const colorsRaw = Array.isArray(body.colors)
+    ? JSON.stringify((body.colors as unknown[]).map(x => String(x)).filter(Boolean))
+    : '[]';
+  const cardCount = countMainboardCards(text);
+  const id        = genUuid();
+  const now       = Date.now();
+
+  await c.env.DB.prepare(
+    `INSERT INTO decks (id, device_id, name, text, format, colors, card_count, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(id, userId, name, text, format, colorsRaw, cardCount, now, now).run();
+
+  const row = await c.env.DB.prepare(
+    `SELECT id, name, text, format, colors, card_count, created_at, updated_at, is_public
+       FROM decks WHERE id = ?`,
+  ).bind(id).first<DeckDbRow>();
+
+  if (!row) return c.json({ error: 'failed to create deck' }, 500);
+  return c.json(deckRow2Api(row), 201);
+});
+
+// PUT /api/decks/:id — update an existing cloud deck
+app.put('/api/decks/:id', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+
+  // Verify ownership
+  const existing = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!existing) return c.json({ error: 'deck not found' }, 404);
+
+  const body    = await c.req.json().catch(() => ({})) as {
+    name?: unknown; decklist?: unknown; format?: unknown; colors?: unknown;
+  };
+  const fields:  string[]  = [];
+  const values:  unknown[] = [];
+
+  if (body.name !== undefined) {
+    fields.push('name = ?');
+    values.push(String(body.name).trim().slice(0, 200) || 'Untitled');
+  }
+  if (body.decklist !== undefined) {
+    const text = String(body.decklist).trim().slice(0, 200000);
+    fields.push('text = ?');
+    values.push(text);
+    fields.push('card_count = ?');
+    values.push(countMainboardCards(text));
+  }
+  if (body.format !== undefined) {
+    fields.push('format = ?');
+    values.push(String(body.format).trim().toLowerCase().slice(0, 30));
+  }
+  if (body.colors !== undefined) {
+    fields.push('colors = ?');
+    values.push(Array.isArray(body.colors)
+      ? JSON.stringify((body.colors as unknown[]).map(x => String(x)).filter(Boolean))
+      : '[]');
+  }
+  if (fields.length === 0) return c.json({ error: 'nothing to update' }, 400);
+
+  const now = Date.now();
+  fields.push('updated_at = ?');
+  values.push(now);
+  values.push(deckId);
+  values.push(userId);
+
+  await c.env.DB.prepare(
+    `UPDATE decks SET ${fields.join(', ')} WHERE id = ? AND device_id = ?`,
+  ).bind(...values).run();
+
+  const row = await c.env.DB.prepare(
+    `SELECT id, name, text, format, colors, card_count, created_at, updated_at, is_public
+       FROM decks WHERE id = ?`,
+  ).bind(deckId).first<DeckDbRow>();
+  if (!row) return c.json({ error: 'deck not found after update' }, 500);
+  return c.json(deckRow2Api(row));
+});
+
+// DELETE /api/decks/:id — delete a cloud deck
+app.delete('/api/decks/:id', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+
+  const result = await c.env.DB.prepare(
+    `DELETE FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).run();
+
+  if (!result.meta.changes) return c.json({ error: 'deck not found' }, 404);
+  return c.json({ ok: true });
+});
+
 // ── Existing anonymous device / deck / collection routes ──────────────────────
 
 app.post('/devices', async (c) => {
