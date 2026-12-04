@@ -160,3 +160,60 @@ describe('ai_unlimited flag — cap bypass for flagged users', () => {
     expect(src).toContain('isUnlimited ? null : MONTHLY_LIMIT_USD,');
   });
 });
+
+// ── Sideboard guide rate-limit and schema coverage ───────────────────────────
+
+describe('P9.1 sideboard guide — required caps and schema present in source', () => {
+  it('defines SIDEBOARD_DAILY_LIMIT', () => {
+    expect(src).toContain('SIDEBOARD_DAILY_LIMIT');
+  });
+
+  it('tracks per-user daily sideboard count in KV (ai:sideboard: prefix)', () => {
+    expect(src).toContain('ai:sideboard:');
+  });
+
+  it('checks isUnlimited before sideboard daily limit', () => {
+    expect(src).toContain('!isUnlimited && sbDayCount >= SIDEBOARD_DAILY_LIMIT');
+  });
+
+  it('checks for non-empty sideboard before proceeding', () => {
+    expect(src).toContain("sideboard.length === 0");
+  });
+
+  it('requires opponent_list in request body', () => {
+    expect(src).toContain('opponent_list is required');
+  });
+
+  it('schema has bring_in array field', () => {
+    expect(src).toContain("'bring_in'");
+  });
+
+  it('schema has sit_out array field', () => {
+    expect(src).toContain("'sit_out'");
+  });
+
+  it('schema has notes string field', () => {
+    expect(src).toContain("'notes'");
+  });
+
+  it('requires auth on /api/ai/sideboard', () => {
+    const sbSection = src.slice(src.indexOf("app.post('/api/ai/sideboard'"));
+    const nextRoute = sbSection.indexOf('\napp.', 10);
+    const sbBody    = sbSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(sbBody).toContain('sign in to use AI sideboard guide');
+  });
+
+  it('requires allowlist on /api/ai/sideboard', () => {
+    const sbSection = src.slice(src.indexOf("app.post('/api/ai/sideboard'"));
+    const nextRoute = sbSection.indexOf('\napp.', 10);
+    const sbBody    = sbSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(sbBody).toContain('ai_allowlist');
+  });
+
+  it('records AI usage for sideboard calls', () => {
+    const sbSection = src.slice(src.indexOf("app.post('/api/ai/sideboard'"));
+    const nextRoute = sbSection.indexOf('\napp.', 10);
+    const sbBody    = sbSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(sbBody).toContain('recordAiUsage');
+  });
+});

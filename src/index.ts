@@ -31,6 +31,7 @@
 //   POST   /api/ai/generate-deck              → AI deck generation (allowlisted users)
 //   POST   /api/ai/archetype                  → archetype detection (authenticated users)
 //   POST   /api/ai/explain                    → explain a card in deck context (allowlisted users)
+//   POST   /api/ai/sideboard                  → sideboard guide vs opponent list (allowlisted users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
 //
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
@@ -91,6 +92,7 @@ const DAILY_GLOBAL_USD      = 3.00;  // across all users per day (cost-based)
 const DECK_GEN_DAILY_LIMIT  = 3;     // per-user deck-gen limit per day
 const SEARCH_DAILY_LIMIT    = 10;    // per-user AI search limit per day
 const EXPLAIN_DAILY_LIMIT   = 20;    // per-user explain limit per day
+const SIDEBOARD_DAILY_LIMIT = 5;     // per-user sideboard guide limit per day
 const SIDEBOARD_MAX         = 15;    // max sideboard cards
 const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -2283,6 +2285,199 @@ app.post('/api/ai/explain', async (c) => {
   );
 
   return c.json({ explanation: result.explanation });
+});
+
+// ── AI: Sideboard guide ───────────────────────────────────────────────────────
+//
+// POST /api/ai/sideboard
+// Given the user's deck, sideboard, format, and opponent's pasted Arena list,
+// returns structured bring-in / sit-out recommendations with reasons.
+// Rate-limited: global daily cap + monthly per-user cap + 5/day per user.
+
+type SideboardCard = { name: string; count: number };
+
+interface SideboardGuideResult {
+  bring_in: Array<{ name: string; reason: string }>;
+  sit_out:  Array<{ name: string; reason: string }>;
+  notes:    string;
+}
+
+app.post('/api/ai/sideboard', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI sideboard guide' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI features are coming soon for your account.' }, 403);
+  }
+
+  // Check unlimited flag
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
+  }
+
+  // 4. Monthly per-user cap
+  const month = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
+  }
+
+  // 5. Per-user daily sideboard limit
+  const sbDayKey   = `ai:sideboard:${username}:${currentDate()}`;
+  const sbDayCount = parseInt((await c.env.AI_KV.get(sbDayKey)) ?? '0', 10);
+  if (!isUnlimited && sbDayCount >= SIDEBOARD_DAILY_LIMIT) {
+    return c.json({ error: `Sideboard guide limit reached (${SIDEBOARD_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
+  }
+
+  // 6. Parse request
+  const body = await c.req.json() as {
+    deck?:          unknown;
+    sideboard?:     unknown;
+    opponent_list?: unknown;
+    archetype?:     unknown;
+    format?:        unknown;
+  };
+
+  const rawDeck = Array.isArray(body.deck) ? body.deck : [];
+  const deck: SideboardCard[] = rawDeck
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({
+      name:  String((e as { name?: unknown }).name  ?? '').trim().slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 100);
+
+  const rawSideboard = Array.isArray(body.sideboard) ? body.sideboard : [];
+  const sideboard: SideboardCard[] = rawSideboard
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({
+      name:  String((e as { name?: unknown }).name  ?? '').trim().slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, SIDEBOARD_MAX);
+
+  if (sideboard.length === 0) {
+    return c.json({ error: 'sideboard is empty — add sideboard cards before using the guide' }, 400);
+  }
+
+  const opponentListRaw = String(body.opponent_list ?? '').trim().slice(0, 3000);
+  if (!opponentListRaw) {
+    return c.json({ error: 'opponent_list is required' }, 400);
+  }
+
+  const archetype = String(body.archetype ?? '').trim().slice(0, 80);
+  const format    = String(body.format    ?? '').trim().slice(0, 40);
+
+  // 7. Build prompt
+  const systemPrompt =
+    'You are a Magic: The Gathering sideboarding expert. ' +
+    'Given a player\'s maindeck, sideboard, and their opponent\'s decklist, ' +
+    'produce a precise sideboard guide. ' +
+    'List which sideboard cards to bring in and which maindeck cards to cut, ' +
+    'with a one-sentence reason for each. ' +
+    'Only recommend cards that are actually in the provided sideboard. ' +
+    'Only cut cards that are actually in the provided maindeck. ' +
+    'Keep each reason under 15 words. ' +
+    'Finish with 1-2 sentence matchup notes covering the key game plan.';
+
+  const deckSummary  = deck.slice(0, 60).map(e => `${e.count}x ${e.name}`).join(', ');
+  const sbSummary    = sideboard.map(e => `${e.count}x ${e.name}`).join(', ');
+  let userMsg = '';
+  if (archetype) userMsg += `Your archetype: ${archetype}\n`;
+  if (format)    userMsg += `Format: ${format}\n`;
+  userMsg += `Your maindeck: ${deckSummary}\n`;
+  userMsg += `Your sideboard: ${sbSummary}\n`;
+  userMsg += `Opponent's list:\n${opponentListRaw}\n\n`;
+  userMsg += 'Produce a sideboard guide for this matchup.';
+
+  // 8. Schema
+  const sideboardSchema = {
+    type: 'object' as const,
+    properties: {
+      bring_in: {
+        type: 'array' as const,
+        items: {
+          type: 'object' as const,
+          properties: {
+            name:   { type: 'string' as const, description: 'Sideboard card name to bring in.' },
+            reason: { type: 'string' as const, description: 'One-sentence reason (≤15 words).' },
+          },
+          required: ['name', 'reason'] as const,
+          additionalProperties: false as const,
+        },
+      },
+      sit_out: {
+        type: 'array' as const,
+        items: {
+          type: 'object' as const,
+          properties: {
+            name:   { type: 'string' as const, description: 'Maindeck card name to cut.' },
+            reason: { type: 'string' as const, description: 'One-sentence reason (≤15 words).' },
+          },
+          required: ['name', 'reason'] as const,
+          additionalProperties: false as const,
+        },
+      },
+      notes: { type: 'string' as const, description: 'Matchup notes (1-2 sentences).' },
+    },
+    required: ['bring_in', 'sit_out', 'notes'] as const,
+    additionalProperties: false as const,
+  };
+
+  // 9. Call AI
+  const { result, tokens } = await callGatewayStructured<SideboardGuideResult>(
+    c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, sideboardSchema, 600,
+  );
+
+  if (!result || !Array.isArray(result.bring_in) || !Array.isArray(result.sit_out)) {
+    return c.json({ error: 'AI did not return a sideboard guide. Try again.' }, 500);
+  }
+
+  // 10. Record usage
+  const aiTokens: AiUsageTokens = {
+    input_tokens:                tokens.input_tokens                ?? 0,
+    output_tokens:               tokens.output_tokens               ?? 0,
+    cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
+  };
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal, isUnlimited);
+
+  // Increment daily sideboard counter
+  await c.env.AI_KV.put(sbDayKey, String(sbDayCount + 1), { expirationTtl: 86400 * 2 });
+
+  console.log(
+    `[AI sideboard] user=${username} deck=${deck.length} sb=${sideboard.length} ` +
+    `input=${aiTokens.input_tokens} output=${aiTokens.output_tokens}`,
+  );
+
+  return c.json({
+    bring_in: result.bring_in,
+    sit_out:  result.sit_out,
+    notes:    result.notes ?? '',
+  });
 });
 
 // ── Admin: allowlist management ───────────────────────────────────────────────
