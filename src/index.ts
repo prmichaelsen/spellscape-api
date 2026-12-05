@@ -32,6 +32,7 @@
 //   POST   /api/ai/archetype                  → archetype detection (authenticated users)
 //   POST   /api/ai/explain                    → explain a card in deck context (allowlisted users)
 //   POST   /api/ai/sideboard                  → sideboard guide vs opponent list (allowlisted users)
+//   POST   /api/ai/upgrade                   → upgrade path ranked by price impact (allowlisted users)
 //   GET    /api/ai/usage                      → current user's AI usage this month
 //
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
@@ -94,6 +95,7 @@ const SEARCH_DAILY_LIMIT    = 10;    // per-user AI search limit per day
 const EXPLAIN_DAILY_LIMIT   = 20;    // per-user explain limit per day
 const SIDEBOARD_DAILY_LIMIT = 5;     // per-user sideboard guide limit per day
 const SIDEBOARD_MAX         = 15;    // max sideboard cards
+const UPGRADE_DAILY_LIMIT   = 3;     // per-user upgrade path limit per day
 const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
 ]);
@@ -2476,6 +2478,167 @@ app.post('/api/ai/sideboard', async (c) => {
   return c.json({
     bring_in: result.bring_in,
     sit_out:  result.sit_out,
+    notes:    result.notes ?? '',
+  });
+});
+
+// ── AI: Upgrade path ─────────────────────────────────────────────────────────
+//
+// POST /api/ai/upgrade
+// Given the user's deck, format, and optional budget ceiling, returns a list of
+// card-for-card upgrades ranked by value (most impactful per dollar first).
+// Rate-limited: global daily cap + monthly per-user cap + 3/day per user.
+
+interface UpgradeResult {
+  upgrades: Array<{ out: string; in: string; price_delta_usd: number; reason: string }>;
+  notes: string;
+}
+
+app.post('/api/ai/upgrade', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI upgrade path' }, 401);
+  }
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI features are coming soon for your account.' }, 403);
+  }
+
+  // Check unlimited flag
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
+  }
+
+  // 4. Monthly per-user cap
+  const month = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
+  }
+
+  // 5. Per-user daily upgrade limit
+  const upgradeDayKey   = `ai:upgrade:${username}:${currentDate()}`;
+  const upgradeDayCount = parseInt((await c.env.AI_KV.get(upgradeDayKey)) ?? '0', 10);
+  if (!isUnlimited && upgradeDayCount >= UPGRADE_DAILY_LIMIT) {
+    return c.json({ error: `Upgrade path limit reached (${UPGRADE_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
+  }
+
+  // 6. Parse request
+  const body = await c.req.json() as {
+    deck?:       unknown;
+    format?:     unknown;
+    archetype?:  unknown;
+    budget_usd?: unknown;
+  };
+
+  const rawDeck = Array.isArray(body.deck) ? body.deck : [];
+  const deck: SideboardCard[] = rawDeck
+    .filter((e): e is { name: unknown; count: unknown } => e && typeof e === 'object')
+    .map(e => ({
+      name:  String((e as { name?: unknown }).name  ?? '').trim().slice(0, 100),
+      count: Math.max(1, parseInt(String((e as { count?: unknown }).count ?? '1'), 10) || 1),
+    }))
+    .filter(e => e.name)
+    .slice(0, 100);
+
+  if (deck.length === 0) {
+    return c.json({ error: 'deck is empty' }, 400);
+  }
+
+  const format    = String(body.format    ?? '').trim().slice(0, 40);
+  const archetype = String(body.archetype ?? '').trim().slice(0, 80);
+  const budgetUsd = typeof body.budget_usd === 'number' && body.budget_usd > 0
+    ? body.budget_usd : 0;
+
+  // 7. Build prompt
+  const systemPrompt =
+    'You are a Magic: The Gathering deck optimization expert. ' +
+    'Analyze the provided deck and suggest card-for-card upgrades ranked by competitive value per dollar spent. ' +
+    'Each upgrade replaces exactly one card in the deck with a strictly better option. ' +
+    'Rank upgrades from best value (highest competitive gain per dollar) to lowest. ' +
+    'Approximate prices are based on typical TCGplayer market prices. ' +
+    'Use exact Oracle card names only. Respect the deck\'s color identity and format legality. ' +
+    'Keep each reason under 15 words.';
+
+  const deckSummary = deck.slice(0, 60).map(e => `${e.count}x ${e.name}`).join(', ');
+  let userMsg = '';
+  if (archetype) userMsg += `Archetype: ${archetype}\n`;
+  if (format)    userMsg += `Format: ${format}\n`;
+  userMsg += `Deck: ${deckSummary}\n`;
+  if (budgetUsd > 0) userMsg += `Total upgrade budget: ~$${budgetUsd}\n`;
+  userMsg += 'Suggest 5–8 card-for-card upgrades ranked by value (best value first).';
+
+  // 8. Schema
+  const upgradeSchema = {
+    type: 'object' as const,
+    properties: {
+      upgrades: {
+        type: 'array' as const,
+        items: {
+          type: 'object' as const,
+          properties: {
+            out:            { type: 'string'  as const, description: 'Exact name of the card to remove from deck.' },
+            in:             { type: 'string'  as const, description: 'Exact name of the card to add.' },
+            price_delta_usd:{ type: 'number'  as const, description: 'Approximate additional cost in USD (can be negative if cheaper).' },
+            reason:         { type: 'string'  as const, description: 'One-sentence reason (≤15 words).' },
+          },
+          required: ['out', 'in', 'price_delta_usd', 'reason'] as const,
+          additionalProperties: false as const,
+        },
+      },
+      notes: { type: 'string' as const, description: 'Overall upgrade strategy (1–2 sentences).' },
+    },
+    required: ['upgrades', 'notes'] as const,
+    additionalProperties: false as const,
+  };
+
+  // 9. Call AI
+  const { result, tokens } = await callGatewayStructured<UpgradeResult>(
+    c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, upgradeSchema, 800,
+  );
+
+  if (!result || !Array.isArray(result.upgrades)) {
+    return c.json({ error: 'AI did not return upgrade suggestions. Try again.' }, 500);
+  }
+
+  // 10. Record usage
+  const aiTokens: AiUsageTokens = {
+    input_tokens:                tokens.input_tokens                ?? 0,
+    output_tokens:               tokens.output_tokens               ?? 0,
+    cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
+  };
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal, isUnlimited);
+
+  // Increment daily upgrade counter
+  await c.env.AI_KV.put(upgradeDayKey, String(upgradeDayCount + 1), { expirationTtl: 86400 * 2 });
+
+  console.log(
+    `[AI upgrade] user=${username} deck=${deck.length} ` +
+    `input=${aiTokens.input_tokens} output=${aiTokens.output_tokens}`,
+  );
+
+  return c.json({
+    upgrades: result.upgrades,
     notes:    result.notes ?? '',
   });
 });

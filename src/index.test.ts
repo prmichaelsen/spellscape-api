@@ -217,3 +217,62 @@ describe('P9.1 sideboard guide — required caps and schema present in source', 
     expect(sbBody).toContain('recordAiUsage');
   });
 });
+
+// ── Upgrade path rate-limit and schema coverage ───────────────────────────────
+
+describe('P9.1 upgrade path — required caps and schema present in source', () => {
+  it('defines UPGRADE_DAILY_LIMIT', () => {
+    expect(src).toContain('UPGRADE_DAILY_LIMIT');
+  });
+
+  it('tracks per-user daily upgrade count in KV (ai:upgrade: prefix)', () => {
+    expect(src).toContain('ai:upgrade:');
+  });
+
+  it('checks isUnlimited before upgrade daily limit', () => {
+    expect(src).toContain('!isUnlimited && upgradeDayCount >= UPGRADE_DAILY_LIMIT');
+  });
+
+  it('checks for non-empty deck before proceeding', () => {
+    const upgradeSection = src.slice(src.indexOf("app.post('/api/ai/upgrade'"));
+    const nextRoute = upgradeSection.indexOf('\napp.', 10);
+    const upgradeBody = upgradeSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(upgradeBody).toContain('deck is empty');
+  });
+
+  it('schema has upgrades array field', () => {
+    expect(src).toContain("'upgrades'");
+  });
+
+  it('schema has notes string field for upgrade', () => {
+    const upgradeSection = src.slice(src.indexOf("app.post('/api/ai/upgrade'"));
+    const nextRoute = upgradeSection.indexOf('\napp.', 10);
+    const upgradeBody = upgradeSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(upgradeBody).toContain("'notes'");
+  });
+
+  it('schema upgrade item has out, in, price_delta_usd, reason fields', () => {
+    expect(src).toContain('price_delta_usd');
+  });
+
+  it('requires auth on /api/ai/upgrade', () => {
+    const upgradeSection = src.slice(src.indexOf("app.post('/api/ai/upgrade'"));
+    const nextRoute = upgradeSection.indexOf('\napp.', 10);
+    const upgradeBody = upgradeSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(upgradeBody).toContain('sign in to use AI upgrade path');
+  });
+
+  it('requires allowlist on /api/ai/upgrade', () => {
+    const upgradeSection = src.slice(src.indexOf("app.post('/api/ai/upgrade'"));
+    const nextRoute = upgradeSection.indexOf('\napp.', 10);
+    const upgradeBody = upgradeSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(upgradeBody).toContain('ai_allowlist');
+  });
+
+  it('records AI usage for upgrade calls', () => {
+    const upgradeSection = src.slice(src.indexOf("app.post('/api/ai/upgrade'"));
+    const nextRoute = upgradeSection.indexOf('\napp.', 10);
+    const upgradeBody = upgradeSection.slice(0, nextRoute > 0 ? nextRoute : undefined);
+    expect(upgradeBody).toContain('recordAiUsage');
+  });
+});
