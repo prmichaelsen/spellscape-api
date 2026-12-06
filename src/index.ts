@@ -2850,6 +2850,137 @@ app.get('/api/meta/decklists', async (c) => {
   });
 });
 
+// GET /api/meta/archetypes
+// Clusters the most recent meta decklists into archetypes by card-overlap
+// similarity. No auth required.
+//
+// Algorithm (greedy Jaccard clustering):
+//   1. For each deck, build a fingerprint = set of non-land cards with ≥ 3 copies.
+//   2. For each deck (in row order), join the first cluster whose fingerprint
+//      shares ≥ CLUSTER_OVERLAP cards with the deck's fingerprint; else new cluster.
+//   3. Name each cluster by its most-common non-land cards (by frequency across
+//      all member decklists, top 3).
+//   4. Return clusters sorted by size desc with share %, archetype name, and a
+//      sample decklist.
+app.get('/api/meta/archetypes', async (c) => {
+  const CLUSTER_OVERLAP = 3;    // min shared fingerprint cards to join a cluster
+  const NAME_CARDS      = 3;    // top-N cards used to name the archetype
+  const BASIC_LANDS     = new Set([
+    'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
+  ]);
+
+  // Helpers ----------------------------------------------------------------
+  function parseDeckFingerprint(text: string): Set<string> {
+    const counts = new Map<string, number>();
+    let inMain = false;
+    for (const raw of text.split('\n')) {
+      const t = raw.trim();
+      if (!t) continue;
+      const up = t.toUpperCase();
+      if (up === 'DECK' || up === 'MAIN') { inMain = true; continue; }
+      if (up === 'SIDEBOARD' || up === 'COMMANDER' || up === 'COMPANION') {
+        inMain = false;
+        continue;
+      }
+      if (!inMain) continue;
+      const m = t.match(/^(\d+)\s+(.+?)(?:\s+\([A-Za-z0-9]+\))?$/);
+      if (!m) continue;
+      const qty  = parseInt(m[1], 10);
+      const name = m[2].trim();
+      if (BASIC_LANDS.has(name)) continue;
+      counts.set(name, (counts.get(name) ?? 0) + qty);
+    }
+    // Fingerprint = cards with ≥ 3 copies (the "playset" cards)
+    const fp = new Set<string>();
+    for (const [name, qty] of counts) {
+      if (qty >= 3) fp.add(name);
+    }
+    return fp;
+  }
+
+  function overlap(a: Set<string>, b: Set<string>): number {
+    let n = 0;
+    for (const x of a) if (b.has(x)) n++;
+    return n;
+  }
+
+  // Load all decklists for the most recent snapshot -------------------------
+  const snap = await c.env.DB.prepare(
+    `SELECT id, source_url, fetched_at FROM meta_snapshots ORDER BY fetched_at DESC LIMIT 1`
+  ).first<{ id: string; source_url: string; fetched_at: number }>();
+
+  if (!snap) return c.json({ snapshot: null, archetypes: [] });
+
+  const rows = await c.env.DB.prepare(
+    `SELECT id, name, text FROM meta_decklists WHERE snapshot_id = ? ORDER BY rowid LIMIT 100`
+  ).bind(snap.id).all<{ id: string; name: string; text: string }>();
+
+  const decks = rows.results;
+  if (!decks.length) return c.json({ snapshot: { id: snap.id, source_url: snap.source_url, fetched_at: snap.fetched_at }, archetypes: [] });
+
+  // Build fingerprints -------------------------------------------------------
+  const fps = decks.map(d => parseDeckFingerprint(d.text));
+
+  // Greedy clustering --------------------------------------------------------
+  type Cluster = {
+    fps:     Array<Set<string>>;
+    decks:   Array<{ id: string; name: string; text: string }>;
+  };
+  const clusters: Cluster[] = [];
+
+  for (let i = 0; i < decks.length; i++) {
+    const fp = fps[i];
+    let placed = false;
+    for (const cl of clusters) {
+      // Check overlap with the cluster's first (representative) fingerprint
+      if (overlap(cl.fps[0], fp) >= CLUSTER_OVERLAP) {
+        cl.fps.push(fp);
+        cl.decks.push(decks[i]);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      clusters.push({ fps: [fp], decks: [decks[i]] });
+    }
+  }
+
+  // Name each cluster --------------------------------------------------------
+  const total = decks.length;
+  const result = clusters
+    .sort((a, b) => b.decks.length - a.decks.length)
+    .map(cl => {
+      // Count card frequency across all cluster members
+      const freq = new Map<string, number>();
+      for (const d of cl.decks) {
+        for (const card of parseDeckFingerprint(d.text)) {
+          freq.set(card, (freq.get(card) ?? 0) + 1);
+        }
+      }
+      const topCards = [...freq.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, NAME_CARDS)
+        .map(e => e[0]);
+      const name  = topCards.length ? topCards.join(' / ') : 'Misc';
+      const share = cl.decks.length / total;
+      const sample = cl.decks[0];
+      return {
+        name,
+        share,
+        deck_count:    cl.decks.length,
+        key_cards:     topCards,
+        sample_name:   sample.name,
+        sample_decklist: sample.text,
+      };
+    });
+
+  return c.json({
+    snapshot: { id: snap.id, source_url: snap.source_url, fetched_at: snap.fetched_at },
+    archetypes: result,
+    total_decklists: total,
+  });
+});
+
 // ── Authenticated cloud deck CRUD (/api/decks) ───────────────────────────────
 
 /**
