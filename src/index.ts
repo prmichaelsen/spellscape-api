@@ -2855,22 +2855,46 @@ app.get('/api/meta/decklists', async (c) => {
 // similarity. No auth required.
 //
 // Algorithm (greedy Jaccard clustering):
-//   1. For each deck, build a fingerprint = set of non-land cards with ≥ 3 copies.
-//   2. For each deck (in row order), join the first cluster whose fingerprint
-//      shares ≥ CLUSTER_OVERLAP cards with the deck's fingerprint; else new cluster.
-//   3. Name each cluster by its most-common non-land cards (by frequency across
-//      all member decklists, top 3).
-//   4. Return clusters sorted by size desc with share %, archetype name, and a
-//      sample decklist.
+//   1. Build a global "mana-base exclusion" set: cards appearing as 4-of in
+//      ≥30% of all decklists (these are dual lands / mana fixers, not spells).
+//   2. For each deck, build a fingerprint = set of non-land, non-mana-base
+//      cards with ≥ 3 copies (the distinctive spells of the archetype).
+//   3. For each deck (in row order), join the first cluster whose centroid
+//      fingerprint shares ≥ CLUSTER_OVERLAP cards; else new cluster.
+//   4. Name each cluster by its most-common non-land cards (top 3 by freq).
+//   5. Return clusters sorted by size desc with share %, archetype name, and
+//      a sample decklist.
 app.get('/api/meta/archetypes', async (c) => {
-  const CLUSTER_OVERLAP = 3;    // min shared fingerprint cards to join a cluster
-  const NAME_CARDS      = 3;    // top-N cards used to name the archetype
-  const BASIC_LANDS     = new Set([
+  const CLUSTER_OVERLAP     = 2;    // min shared spell cards to join a cluster
+  const NAME_CARDS          = 3;    // top-N cards used to name the archetype
+  const LAND_FREQ_THRESHOLD = 0.15; // card appears as 4-of in ≥15% of decks → mana base
+  const BASIC_LANDS         = new Set([
     'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
+  ]);
+  // Shock lands, fast lands, and other common dual lands by name
+  const KNOWN_DUAL_LANDS    = new Set([
+    // Ravnica shock lands
+    'Blood Crypt', 'Steam Vents', 'Hallowed Fountain', 'Godless Shrine',
+    'Stomping Ground', 'Temple Garden', 'Watery Grave', 'Overgrown Tomb',
+    'Sacred Foundry', 'Breeding Pool',
+    // Kaladesh fast lands
+    'Spirebluff Canal', 'Concealed Courtyard', 'Inspiring Vantage',
+    'Botanical Sanctum', 'Blooming Marsh', 'Choked Estuary', 'Harnessed Lightning',
+    'Inventors Fair', 'Aether Hub',
+    // Common utility lands
+    'Fabled Passage', 'Cavern of Souls', 'Secluded Courtyard',
+    'Haunted Ridge', 'Sundown Pass', 'Shipwreck Marsh', 'Rockfall Vale',
+    'Deathcap Glade', 'Dreamroot Cascade', 'Stormcarved Coast',
+    // Any name ending in "Verge" is a Standard slow dual land (MKM onward)
   ]);
 
   // Helpers ----------------------------------------------------------------
-  function parseDeckFingerprint(text: string): Set<string> {
+
+  /**
+   * Parse all mainboard cards (qty, name) from Arena deck text.
+   * Returns a Map<name, totalQty>.
+   */
+  function parseMainCounts(text: string): Map<string, number> {
     const counts = new Map<string, number>();
     let inMain = false;
     for (const raw of text.split('\n')) {
@@ -2887,12 +2911,62 @@ app.get('/api/meta/archetypes', async (c) => {
       if (!m) continue;
       const qty  = parseInt(m[1], 10);
       const name = m[2].trim();
-      if (BASIC_LANDS.has(name)) continue;
       counts.set(name, (counts.get(name) ?? 0) + qty);
     }
-    // Fingerprint = cards with ≥ 3 copies (the "playset" cards)
+    return counts;
+  }
+
+  /** Return true if a card name matches a known land pattern. */
+  function isLandByName(name: string): boolean {
+    if (BASIC_LANDS.has(name)) return true;
+    if (KNOWN_DUAL_LANDS.has(name)) return true;
+    // All "slow land" dual lands in Standard (MKM onward) end with "Verge"
+    if (name.endsWith('Verge')) return true;
+    // Academy / Castle / other famous utility lands
+    if (name.startsWith('Castle ')) return true;
+    return false;
+  }
+
+  /**
+   * Build the "mana-base exclusion" set for a snapshot's decklist corpus.
+   * Excludes:
+   *   1. Cards matching known land name patterns.
+   *   2. Cards appearing as a 4-of in ≥ LAND_FREQ_THRESHOLD fraction of
+   *      decklists (high-frequency mana fixers / format staples treated as noise).
+   */
+  function buildManaBaseSet(allCounts: Map<string, number>[]): Set<string> {
+    const n = allCounts.length;
+    const exclude = new Set<string>();
+
+    // Pass 1 — name-pattern exclusions
+    for (const counts of allCounts) {
+      for (const name of counts.keys()) {
+        if (isLandByName(name)) exclude.add(name);
+      }
+    }
+
+    // Pass 2 — high-frequency exclusion (card in 4-of in ≥15% of decks)
+    const freq = new Map<string, number>();
+    for (const counts of allCounts) {
+      for (const [name, qty] of counts) {
+        if (exclude.has(name)) continue; // already excluded
+        if (qty >= 4) freq.set(name, (freq.get(name) ?? 0) + 1);
+      }
+    }
+    for (const [name, cnt] of freq) {
+      if (cnt / n >= LAND_FREQ_THRESHOLD) exclude.add(name);
+    }
+
+    return exclude;
+  }
+
+  /**
+   * Build archetype fingerprint: spells (not in exclude set) with ≥ 3 copies.
+   */
+  function buildFingerprint(counts: Map<string, number>, exclude: Set<string>): Set<string> {
     const fp = new Set<string>();
     for (const [name, qty] of counts) {
+      if (exclude.has(name)) continue;
       if (qty >= 3) fp.add(name);
     }
     return fp;
@@ -2916,10 +2990,19 @@ app.get('/api/meta/archetypes', async (c) => {
   ).bind(snap.id).all<{ id: string; name: string; text: string }>();
 
   const decks = rows.results;
-  if (!decks.length) return c.json({ snapshot: { id: snap.id, source_url: snap.source_url, fetched_at: snap.fetched_at }, archetypes: [] });
+  if (!decks.length) {
+    return c.json({
+      snapshot: { id: snap.id, source_url: snap.source_url, fetched_at: snap.fetched_at },
+      archetypes: [],
+    });
+  }
 
-  // Build fingerprints -------------------------------------------------------
-  const fps = decks.map(d => parseDeckFingerprint(d.text));
+  // Parse counts + build mana-base exclusion set ----------------------------
+  const allCounts = decks.map(d => parseMainCounts(d.text));
+  const manaBase  = buildManaBaseSet(allCounts);
+
+  // Build spell fingerprints -------------------------------------------------
+  const fps = allCounts.map(counts => buildFingerprint(counts, manaBase));
 
   // Greedy clustering --------------------------------------------------------
   type Cluster = {
@@ -2932,7 +3015,7 @@ app.get('/api/meta/archetypes', async (c) => {
     const fp = fps[i];
     let placed = false;
     for (const cl of clusters) {
-      // Check overlap with the cluster's first (representative) fingerprint
+      // Check overlap against the cluster's centroid (first representative)
       if (overlap(cl.fps[0], fp) >= CLUSTER_OVERLAP) {
         cl.fps.push(fp);
         cl.decks.push(decks[i]);
@@ -2949,19 +3032,21 @@ app.get('/api/meta/archetypes', async (c) => {
   const total = decks.length;
   const result = clusters
     .sort((a, b) => b.decks.length - a.decks.length)
-    .map(cl => {
-      // Count card frequency across all cluster members
+    .map((cl, idx) => {
+      // Count spell card frequency across all cluster members
       const freq = new Map<string, number>();
       for (const d of cl.decks) {
-        for (const card of parseDeckFingerprint(d.text)) {
-          freq.set(card, (freq.get(card) ?? 0) + 1);
+        const cnts = parseMainCounts(d.text);
+        for (const [name, qty] of cnts) {
+          if (manaBase.has(name)) continue;
+          if (qty >= 3) freq.set(name, (freq.get(name) ?? 0) + 1);
         }
       }
       const topCards = [...freq.entries()]
         .sort((a, b) => b[1] - a[1])
         .slice(0, NAME_CARDS)
         .map(e => e[0]);
-      const name  = topCards.length ? topCards.join(' / ') : 'Misc';
+      const name  = topCards.length ? topCards.join(' / ') : `Archetype ${idx + 1}`;
       const share = cl.decks.length / total;
       const sample = cl.decks[0];
       return {
