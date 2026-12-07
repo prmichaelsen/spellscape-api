@@ -3118,6 +3118,22 @@ function deckRow2Api(row: DeckDbRow) {
   };
 }
 
+// GET /api/decks/:id — single cloud deck for the authenticated user
+app.get('/api/decks/:id', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const row = await c.env.DB.prepare(
+    `SELECT id, name, text, format, colors, card_count, created_at, updated_at, is_public
+       FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<DeckDbRow>();
+  if (!row) return c.json({ error: 'deck not found' }, 404);
+  return c.json(deckRow2Api(row));
+});
+
 // GET /api/decks — list all cloud decks for the authenticated user
 app.get('/api/decks', async (c) => {
   const auth    = makeAuth(c.env);
@@ -3189,6 +3205,7 @@ app.put('/api/decks/:id', async (c) => {
 
   const body    = await c.req.json().catch(() => ({})) as {
     name?: unknown; decklist?: unknown; format?: unknown; colors?: unknown;
+    active_branch?: unknown;
   };
   const fields:  string[]  = [];
   const values:  unknown[] = [];
@@ -3213,6 +3230,26 @@ app.put('/api/decks/:id', async (c) => {
     values.push(Array.isArray(body.colors)
       ? JSON.stringify((body.colors as unknown[]).map(x => String(x)).filter(Boolean))
       : '[]');
+  }
+  if (body.active_branch !== undefined) {
+    // Verify the branch exists for this deck before switching
+    const branchExists = await c.env.DB.prepare(
+      `SELECT name FROM deck_branch WHERE deck_id = ? AND name = ?`,
+    ).bind(deckId, String(body.active_branch).slice(0, 100)).first<{ name: string }>();
+    if (!branchExists) return c.json({ error: 'branch not found' }, 404);
+    fields.push('active_branch = ?');
+    values.push(String(body.active_branch).slice(0, 100));
+    // Also update decks.text to match branch HEAD
+    const head = await c.env.DB.prepare(
+      `SELECT dc.decklist FROM deck_commit dc JOIN deck_branch db ON db.head_commit_id = dc.id
+       WHERE db.deck_id = ? AND db.name = ?`,
+    ).bind(deckId, String(body.active_branch).slice(0, 100)).first<{ decklist: string }>();
+    if (head) {
+      fields.push('text = ?');
+      values.push(head.decklist);
+      fields.push('card_count = ?');
+      values.push(countMainboardCards(head.decklist));
+    }
   }
   if (fields.length === 0) return c.json({ error: 'nothing to update' }, 400);
 
@@ -4410,7 +4447,7 @@ app.post('/api/decks/:id/checkout', async (c) => {
       `UPDATE decks SET text = ?, updated_at = ? WHERE id = ?`,
     ).bind(target.decklist, now * 1000, deckId),
   ]);
-  return c.json({ newCommitId: newId, shortHash: newId.slice(0, 7), message: msg });
+  return c.json({ newCommitId: newId, shortHash: newId.slice(0, 7), message: msg, decklist: target.decklist });
 });
 
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
