@@ -3913,6 +3913,506 @@ async function runSetProbes(db: D1Database, gatewayToken: string): Promise<void>
   }
 }
 
+// ── Deck Version History — Phase 1 ───────────────────────────────────────────
+//
+//   GET    /api/decks/:id/commits                   → list commits (paged)
+//   POST   /api/decks/:id/commits                   → create commit
+//   POST   /api/decks/:id/commits/draft-message     → AI-draft commit message
+//   GET    /api/decks/:id/commits/:cId              → single commit
+//   GET    /api/decks/:id/commits/:cId/diff         → diff vs parent
+//   GET    /api/decks/:id/commits/:aId/diff/:bId    → diff any two commits
+//   GET    /api/decks/:id/branches                  → list branches
+//   POST   /api/decks/:id/branches                  → create branch
+//   DELETE /api/decks/:id/branches/:name            → delete branch
+//   POST   /api/decks/:id/checkout                  → checkout a commit
+
+type CommitRow = {
+  id: string; deck_id: string; branch_name: string;
+  parent_id: string | null; author_id: string; message: string;
+  decklist: string; content_hash: string; created_at: number;
+};
+type BranchRow = {
+  deck_id: string; name: string; head_commit_id: string;
+  created_at: number; updated_at: number;
+};
+type DiffEntry = { name: string; count: number };
+type DiffResult = {
+  added: DiffEntry[];
+  removed: DiffEntry[];
+  changed: Array<{ name: string; from: number; to: number }>;
+};
+
+/** SHA-256 of a normalised Arena decklist for change-detection. */
+async function computeContentHash(decklist: string): Promise<string> {
+  const sections: Record<string, string[]> = {};
+  let cur = 'deck';
+  for (const raw of decklist.split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    const up = t.toUpperCase();
+    if (up === 'DECK' || up === 'MAIN') { cur = 'deck'; continue; }
+    if (up === 'SIDEBOARD')             { cur = 'sideboard'; continue; }
+    if (up === 'COMMANDER')             { cur = 'commander'; continue; }
+    if (up === 'COMPANION')             { cur = 'companion'; continue; }
+    if (!sections[cur]) sections[cur] = [];
+    sections[cur].push(t);
+  }
+  for (const key of Object.keys(sections)) {
+    sections[key].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  }
+  const order = ['deck', 'sideboard', 'commander', 'companion'];
+  const parts = order.filter(k => sections[k]?.length)
+    .map(k => `${k}\n${sections[k].join('\n')}`);
+  const normalized = parts.join('\n\n');
+  const buf  = new TextEncoder().encode(normalized);
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Parse Arena decklist into per-section name→count maps. */
+function parseDecklistSections(text: string): Record<string, Map<string, number>> {
+  const secs: Record<string, Map<string, number>> = {};
+  let cur = 'deck';
+  for (const raw of text.split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    const up = t.toUpperCase();
+    if (up === 'DECK' || up === 'MAIN') { cur = 'deck'; continue; }
+    if (up === 'SIDEBOARD')             { cur = 'sideboard'; continue; }
+    if (up === 'COMMANDER')             { cur = 'commander'; continue; }
+    if (up === 'COMPANION')             { cur = 'companion'; continue; }
+    const m = t.match(/^(\d+)\s+(.+?)(?:\s+\([A-Za-z0-9]+\))?(?:\s+\d+)?$/);
+    if (!m) continue;
+    if (!secs[cur]) secs[cur] = new Map();
+    secs[cur].set(m[2].trim(), (secs[cur].get(m[2].trim()) ?? 0) + parseInt(m[1], 10));
+  }
+  return secs;
+}
+
+/** Diff two Arena decklist strings. Mainboard-only. */
+function diffDeckTexts(aText: string, bText: string): DiffResult {
+  const aMain = parseDecklistSections(aText)['deck'] ?? new Map<string, number>();
+  const bMain = parseDecklistSections(bText)['deck'] ?? new Map<string, number>();
+  const added: DiffEntry[] = [], removed: DiffEntry[] = [];
+  const changed: Array<{ name: string; from: number; to: number }> = [];
+  const all = new Set([...aMain.keys(), ...bMain.keys()]);
+  for (const name of all) {
+    const a = aMain.get(name) ?? 0, b = bMain.get(name) ?? 0;
+    if (a === b) continue;
+    if (a === 0) added.push({ name, count: b });
+    else if (b === 0) removed.push({ name, count: a });
+    else changed.push({ name, from: a, to: b });
+  }
+  return { added, removed, changed };
+}
+
+/** Create the first commit + branch for a deck with no history. */
+async function bootstrapDeckHistory(
+  db: D1Database, deckId: string, userId: string, decklist: string,
+): Promise<void> {
+  const hash = await computeContentHash(decklist);
+  const cid  = genUuid();
+  const now  = Math.floor(Date.now() / 1000);
+  await db.batch([
+    db.prepare(
+      `INSERT INTO deck_commit
+         (id, deck_id, branch_name, parent_id, author_id, message, decklist, content_hash, created_at)
+       VALUES (?, ?, 'main', NULL, ?, 'Initial commit', ?, ?, ?)`,
+    ).bind(cid, deckId, userId, decklist, hash, now),
+    db.prepare(
+      `INSERT INTO deck_branch (deck_id, name, head_commit_id, created_at, updated_at)
+       VALUES (?, 'main', ?, ?, ?) ON CONFLICT(deck_id, name) DO NOTHING`,
+    ).bind(deckId, cid, now, now),
+    db.prepare(`UPDATE decks SET active_branch = 'main' WHERE id = ?`).bind(deckId),
+  ]);
+}
+
+/** Ensure history exists; no-op if already bootstrapped. */
+async function ensureDeckBootstrapped(
+  db: D1Database, deckId: string, userId: string,
+): Promise<void> {
+  const ex = await db.prepare(
+    `SELECT deck_id FROM deck_branch WHERE deck_id = ? LIMIT 1`,
+  ).bind(deckId).first<{ deck_id: string }>();
+  if (ex) return;
+  const deck = await db.prepare(
+    `SELECT text FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ text: string }>();
+  if (!deck) return;
+  await bootstrapDeckHistory(db, deckId, userId, deck.text);
+}
+
+/** Short commit summary for AI draft input (adds/removes). */
+function commitDiffSummary(diff: DiffResult): string {
+  const parts: string[] = [];
+  for (const e of diff.added)   parts.push(`+${e.count} ${e.name}`);
+  for (const e of diff.removed) parts.push(`-${e.count} ${e.name}`);
+  for (const e of diff.changed) parts.push(`${e.name} ${e.from}→${e.to}`);
+  return parts.join(', ') || 'no mainboard changes';
+}
+
+// GET /api/decks/:id/commits — list commits on a branch (newest first, paged)
+app.get('/api/decks/:id/commits', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+
+  await ensureDeckBootstrapped(c.env.DB, deckId, userId);
+
+  const branch   = String(c.req.query('branch') ?? 'main').slice(0, 100);
+  const page     = Math.max(1, parseInt(c.req.query('page') ?? '1', 10));
+  const pageSize = 20;
+  const offset   = (page - 1) * pageSize;
+
+  const rows = await c.env.DB.prepare(
+    `SELECT id, deck_id, branch_name, parent_id, author_id, message, content_hash, created_at
+       FROM deck_commit
+      WHERE deck_id = ? AND branch_name = ?
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?`,
+  ).bind(deckId, branch, pageSize, offset).all<Omit<CommitRow, 'decklist'>>();
+
+  const activeBranch = await c.env.DB.prepare(
+    `SELECT active_branch FROM decks WHERE id = ?`,
+  ).bind(deckId).first<{ active_branch: string }>();
+
+  return c.json({
+    commits: (rows.results ?? []).map(r => ({
+      id:          r.id,
+      shortHash:   r.id.slice(0, 7),
+      branchName:  r.branch_name,
+      parentId:    r.parent_id,
+      message:     r.message,
+      contentHash: r.content_hash,
+      createdAt:   r.created_at,
+    })),
+    branch,
+    activeBranch: activeBranch?.active_branch ?? 'main',
+    page,
+    pageSize,
+  });
+});
+
+// POST /api/decks/:id/commits/draft-message — AI-draft commit message
+// (registered BEFORE the /:cId wildcard route)
+app.post('/api/decks/:id/commits/draft-message', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) return c.json({ error: 'AI unavailable' }, 503);
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+  const body = await c.req.json().catch(() => ({})) as {
+    decklist?: unknown; parentCommitId?: unknown;
+  };
+  const decklist = String(body.decklist ?? '').trim().slice(0, 200000);
+  let parentText = '';
+  if (body.parentCommitId && isValidUuid(String(body.parentCommitId))) {
+    const par = await c.env.DB.prepare(
+      `SELECT decklist FROM deck_commit WHERE id = ? AND deck_id = ?`,
+    ).bind(String(body.parentCommitId), deckId).first<{ decklist: string }>();
+    if (par) parentText = par.decklist;
+  }
+  const diff    = parentText ? diffDeckTexts(parentText, decklist) : { added: [], removed: [], changed: [] };
+  const summary = commitDiffSummary(diff);
+  const schema  = { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] };
+  const { result } = await callGatewayStructured<{ message: string }>(
+    c.env.GATEWAY_TOKEN,
+    'You write short MTG deck commit messages (< 60 chars). Summarize the deck change as an imperative sentence. Examples: "Add 4 Thoughtseize to sideboard", "Replace Shock with Lightning Bolt", "Initial commit".',
+    `Deck changes: ${summary}`,
+    schema, 300,
+  );
+  return c.json({ message: result?.message ?? summary });
+});
+
+// POST /api/decks/:id/commits — create a commit
+app.post('/api/decks/:id/commits', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, text, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; text: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+  await ensureDeckBootstrapped(c.env.DB, deckId, userId);
+
+  const body = await c.req.json().catch(() => ({})) as {
+    message?: unknown; decklist?: unknown;
+  };
+  const decklist = String(body.decklist ?? deck.text).trim().slice(0, 200000);
+  const message  = String(body.message ?? '').trim().slice(0, 500) || 'Update deck';
+  const hash     = await computeContentHash(decklist);
+  const branch   = deck.active_branch ?? 'main';
+
+  // 409 if nothing changed vs HEAD
+  const headBranch = await c.env.DB.prepare(
+    `SELECT head_commit_id FROM deck_branch WHERE deck_id = ? AND name = ?`,
+  ).bind(deckId, branch).first<{ head_commit_id: string }>();
+  if (headBranch) {
+    const head = await c.env.DB.prepare(
+      `SELECT content_hash FROM deck_commit WHERE id = ?`,
+    ).bind(headBranch.head_commit_id).first<{ content_hash: string }>();
+    if (head?.content_hash === hash) return c.json({ error: 'nothing changed' }, 409);
+  }
+  const commitId = genUuid();
+  const parentId = headBranch?.head_commit_id ?? null;
+  const now      = Math.floor(Date.now() / 1000);
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO deck_commit
+         (id, deck_id, branch_name, parent_id, author_id, message, decklist, content_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(commitId, deckId, branch, parentId, userId, message, decklist, hash, now),
+    c.env.DB.prepare(
+      `INSERT INTO deck_branch (deck_id, name, head_commit_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(deck_id, name) DO UPDATE SET head_commit_id = excluded.head_commit_id, updated_at = excluded.updated_at`,
+    ).bind(deckId, branch, commitId, now, now),
+    c.env.DB.prepare(
+      `UPDATE decks SET text = ?, updated_at = ? WHERE id = ?`,
+    ).bind(decklist, now * 1000, deckId),
+  ]);
+  return c.json({ commitId, shortHash: commitId.slice(0, 7), message, createdAt: now }, 201);
+});
+
+// GET /api/decks/:id/commits/:cId — single commit (includes decklist)
+app.get('/api/decks/:id/commits/:cId', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  const cId    = c.req.param('cId');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+  const commit = await c.env.DB.prepare(
+    `SELECT id, branch_name, parent_id, author_id, message, decklist, content_hash, created_at
+       FROM deck_commit WHERE id = ? AND deck_id = ?`,
+  ).bind(cId, deckId).first<CommitRow>();
+  if (!commit) return c.json({ error: 'commit not found' }, 404);
+  return c.json({
+    id: commit.id, shortHash: commit.id.slice(0, 7),
+    branchName: commit.branch_name, parentId: commit.parent_id,
+    message: commit.message, decklist: commit.decklist,
+    contentHash: commit.content_hash, createdAt: commit.created_at,
+  });
+});
+
+// GET /api/decks/:id/commits/:cId/diff — diff a commit vs its parent
+app.get('/api/decks/:id/commits/:cId/diff', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  const cId    = c.req.param('cId');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+  const commit = await c.env.DB.prepare(
+    `SELECT decklist, parent_id FROM deck_commit WHERE id = ? AND deck_id = ?`,
+  ).bind(cId, deckId).first<{ decklist: string; parent_id: string | null }>();
+  if (!commit) return c.json({ error: 'commit not found' }, 404);
+  let parentText = '';
+  if (commit.parent_id) {
+    const par = await c.env.DB.prepare(
+      `SELECT decklist FROM deck_commit WHERE id = ?`,
+    ).bind(commit.parent_id).first<{ decklist: string }>();
+    if (par) parentText = par.decklist;
+  }
+  return c.json(diffDeckTexts(parentText, commit.decklist));
+});
+
+// GET /api/decks/:id/commits/:aId/diff/:bId — diff any two commits
+app.get('/api/decks/:id/commits/:aId/diff/:bId', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  const aId    = c.req.param('aId');
+  const bId    = c.req.param('bId');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+  const [cA, cB] = await Promise.all([
+    c.env.DB.prepare(`SELECT decklist FROM deck_commit WHERE id = ? AND deck_id = ?`)
+      .bind(aId, deckId).first<{ decklist: string }>(),
+    c.env.DB.prepare(`SELECT decklist FROM deck_commit WHERE id = ? AND deck_id = ?`)
+      .bind(bId, deckId).first<{ decklist: string }>(),
+  ]);
+  if (!cA || !cB) return c.json({ error: 'one or both commits not found' }, 404);
+  return c.json(diffDeckTexts(cA.decklist, cB.decklist));
+});
+
+// GET /api/decks/:id/branches — list branches for a deck
+app.get('/api/decks/:id/branches', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+  await ensureDeckBootstrapped(c.env.DB, deckId, userId);
+  const rows = await c.env.DB.prepare(
+    `SELECT name, head_commit_id, created_at, updated_at
+       FROM deck_branch WHERE deck_id = ? ORDER BY name ASC`,
+  ).bind(deckId).all<Omit<BranchRow, 'deck_id'>>();
+  return c.json({
+    branches: (rows.results ?? []).map(r => ({
+      name: r.name, headCommitId: r.head_commit_id,
+      shortHash: r.head_commit_id.slice(0, 7),
+      isActive: r.name === (deck.active_branch ?? 'main'),
+      createdAt: r.created_at, updatedAt: r.updated_at,
+    })),
+    activeBranch: deck.active_branch ?? 'main',
+  });
+});
+
+// POST /api/decks/:id/branches — create a new branch
+app.post('/api/decks/:id/branches', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+  await ensureDeckBootstrapped(c.env.DB, deckId, userId);
+  const body = await c.req.json().catch(() => ({})) as {
+    name?: unknown; fromCommitId?: unknown;
+  };
+  const name = String(body.name ?? '').trim().slice(0, 100).replace(/[^a-zA-Z0-9_-]/g, '-');
+  if (!name) return c.json({ error: 'branch name required' }, 400);
+  if (name === 'main') return c.json({ error: 'cannot create a branch named main' }, 400);
+  const conflict = await c.env.DB.prepare(
+    `SELECT name FROM deck_branch WHERE deck_id = ? AND name = ?`,
+  ).bind(deckId, name).first();
+  if (conflict) return c.json({ error: 'branch already exists' }, 409);
+  let fromId = String(body.fromCommitId ?? '');
+  if (!isValidUuid(fromId)) {
+    const head = await c.env.DB.prepare(
+      `SELECT head_commit_id FROM deck_branch WHERE deck_id = ? AND name = ?`,
+    ).bind(deckId, deck.active_branch ?? 'main').first<{ head_commit_id: string }>();
+    fromId = head?.head_commit_id ?? '';
+  }
+  if (!fromId) return c.json({ error: 'no source commit found' }, 400);
+  const now = Math.floor(Date.now() / 1000);
+  await c.env.DB.prepare(
+    `INSERT INTO deck_branch (deck_id, name, head_commit_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).bind(deckId, name, fromId, now, now).run();
+  return c.json({ name, headCommitId: fromId, shortHash: fromId.slice(0, 7), createdAt: now }, 201);
+});
+
+// DELETE /api/decks/:id/branches/:name — delete a branch
+app.delete('/api/decks/:id/branches/:name', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId     = session.user.id;
+  const deckId     = c.req.param('id');
+  const branchName = c.req.param('name');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+  if (branchName === (deck.active_branch ?? 'main'))
+    return c.json({ error: 'cannot delete the active branch' }, 400);
+  const count = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM deck_branch WHERE deck_id = ?`,
+  ).bind(deckId).first<{ n: number }>();
+  if ((count?.n ?? 0) <= 1) return c.json({ error: 'cannot delete the only branch' }, 400);
+  const ex = await c.env.DB.prepare(
+    `SELECT name FROM deck_branch WHERE deck_id = ? AND name = ?`,
+  ).bind(deckId, branchName).first<{ name: string }>();
+  if (!ex) return c.json({ error: 'branch not found' }, 404);
+  await c.env.DB.prepare(
+    `DELETE FROM deck_branch WHERE deck_id = ? AND name = ?`,
+  ).bind(deckId, branchName).run();
+  return c.json({ ok: true });
+});
+
+// POST /api/decks/:id/checkout — checkout a prior commit (creates new commit on active branch)
+app.post('/api/decks/:id/checkout', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, text, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; text: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+  const body = await c.req.json().catch(() => ({})) as { commitId?: unknown };
+  const targetId = String(body.commitId ?? '');
+  if (!targetId) return c.json({ error: 'commitId required' }, 400);
+  const target = await c.env.DB.prepare(
+    `SELECT id, decklist, message, content_hash FROM deck_commit WHERE id = ? AND deck_id = ?`,
+  ).bind(targetId, deckId).first<{ id: string; decklist: string; message: string; content_hash: string }>();
+  if (!target) return c.json({ error: 'commit not found' }, 404);
+  const branch = deck.active_branch ?? 'main';
+  const headBranch = await c.env.DB.prepare(
+    `SELECT head_commit_id FROM deck_branch WHERE deck_id = ? AND name = ?`,
+  ).bind(deckId, branch).first<{ head_commit_id: string }>();
+  // 409 if already at that commit
+  const head = headBranch ? await c.env.DB.prepare(
+    `SELECT content_hash FROM deck_commit WHERE id = ?`,
+  ).bind(headBranch.head_commit_id).first<{ content_hash: string }>() : null;
+  if (head?.content_hash === target.content_hash)
+    return c.json({ error: 'already at this commit' }, 409);
+  const newId  = genUuid();
+  const msg    = `Revert to ${target.id.slice(0, 7)}: ${target.message}`;
+  const now    = Math.floor(Date.now() / 1000);
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO deck_commit
+         (id, deck_id, branch_name, parent_id, author_id, message, decklist, content_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(newId, deckId, branch, headBranch?.head_commit_id ?? null, userId, msg, target.decklist, target.content_hash, now),
+    c.env.DB.prepare(
+      `INSERT INTO deck_branch (deck_id, name, head_commit_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(deck_id, name) DO UPDATE SET head_commit_id = excluded.head_commit_id, updated_at = excluded.updated_at`,
+    ).bind(deckId, branch, newId, now, now),
+    c.env.DB.prepare(
+      `UPDATE decks SET text = ?, updated_at = ? WHERE id = ?`,
+    ).bind(target.decklist, now * 1000, deckId),
+  ]);
+  return c.json({ newCommitId: newId, shortHash: newId.slice(0, 7), message: msg });
+});
+
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
 
 export default {
