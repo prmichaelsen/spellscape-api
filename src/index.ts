@@ -38,6 +38,9 @@
 //   GET    /api/admin/ai-allowlist            → list allowlist (ADMIN_SECRET)
 //   POST   /api/admin/ai-allowlist            → add/remove username (ADMIN_SECRET)
 //   POST   /api/admin/sync                    → trigger card cache sync + set probes (ADMIN_SECRET)
+//
+//   POST   /api/decks/:id/results             → record a match result (Phase 2)
+//   GET    /api/decks/:id/commits/:cId/results → list results for a commit (Phase 2)
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -3507,6 +3510,7 @@ app.put('/api/deck/:id/publish', async (c) => {
 });
 
 // GET /api/shared/:username/:slug — fetch a public deck by vanity URL (no auth)
+// Optional query param: ?ref=<commitId|shortHash> — returns that commit's decklist snapshot.
 app.get('/api/shared/:username/:slug', async (c) => {
   const username = c.req.param('username');
   const slug     = c.req.param('slug');
@@ -3537,16 +3541,35 @@ app.get('/api/shared/:username/:slug', async (c) => {
 
   if (!row) return c.json({ error: 'deck not found or not public' }, 404);
 
+  // Phase 2: ?ref=<commitId|shortHash> — serve a specific commit snapshot.
+  const refParam = c.req.query('ref');
+  let deckText = row.text;
+  let refCommitId: string | null = null;
+  if (refParam) {
+    const ref = String(refParam).slice(0, 36).toLowerCase();
+    // Try exact UUID match first; fall back to prefix scan for short hashes (7+ chars).
+    let commit: { id: string; decklist: string } | null = null;
+    if (ref.length >= 7) {
+      commit = await c.env.DB.prepare(
+        `SELECT id, decklist FROM deck_commit WHERE deck_id = ? AND LOWER(id) LIKE ? LIMIT 1`,
+      ).bind(row.id, `${ref}%`).first<{ id: string; decklist: string }>();
+    }
+    if (!commit) return c.json({ error: 'ref not found' }, 404);
+    deckText     = commit.decklist;
+    refCommitId  = commit.id;
+  }
+
   return c.json({
     deck: {
       id: row.id,
       name: row.name,
-      text: row.text,
+      text: deckText,
       username: row.owner_username ?? username,
       slug,
       created_at: row.created_at,
       updated_at: row.updated_at,
       like_count: row.like_count ?? 0,
+      ...(refCommitId ? { ref_commit_id: refCommitId } : {}),
     },
   });
 });
@@ -4448,6 +4471,126 @@ app.post('/api/decks/:id/checkout', async (c) => {
     ).bind(target.decklist, now * 1000, deckId),
   ]);
   return c.json({ newCommitId: newId, shortHash: newId.slice(0, 7), message: msg, decklist: target.decklist });
+});
+
+// ── Deck Version History — Phase 2 ───────────────────────────────────────────
+//
+//   POST /api/decks/:id/results              → record a match result
+//   GET  /api/decks/:id/commits/:cId/results → list results for a commit
+
+// POST /api/decks/:id/results — record a match result on the active HEAD commit
+app.post('/api/decks/:id/results', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const deck = await c.env.DB.prepare(
+    `SELECT id, active_branch FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string; active_branch: string }>();
+  if (!deck) return c.json({ error: 'deck not found' }, 404);
+
+  const body = await c.req.json().catch(() => ({})) as {
+    commitId?: unknown; outcome?: unknown;
+    opponentArchetype?: unknown; matchDate?: unknown;
+  };
+
+  const outcome = String(body.outcome ?? '').toLowerCase();
+  if (!['win', 'loss', 'draw'].includes(outcome)) {
+    return c.json({ error: 'outcome must be win, loss, or draw' }, 400);
+  }
+
+  // Resolve commitId: use provided UUID or fall back to HEAD of active branch.
+  let commitId = String(body.commitId ?? '');
+  if (!isValidUuid(commitId)) {
+    const branch = deck.active_branch ?? 'main';
+    const head = await c.env.DB.prepare(
+      `SELECT head_commit_id FROM deck_branch WHERE deck_id = ? AND name = ?`,
+    ).bind(deckId, branch).first<{ head_commit_id: string }>();
+    if (!head) return c.json({ error: 'no commits found on active branch' }, 404);
+    commitId = head.head_commit_id;
+  }
+
+  // Verify the commit belongs to this deck.
+  const commit = await c.env.DB.prepare(
+    `SELECT id, content_hash FROM deck_commit WHERE id = ? AND deck_id = ?`,
+  ).bind(commitId, deckId).first<{ id: string; content_hash: string }>();
+  if (!commit) return c.json({ error: 'commit not found' }, 404);
+
+  const matchDateRaw = body.matchDate != null ? parseInt(String(body.matchDate), 10) : null;
+  const matchDate    = matchDateRaw && !isNaN(matchDateRaw) ? matchDateRaw : null;
+  const opponent     = body.opponentArchetype
+    ? String(body.opponentArchetype).slice(0, 100).trim()
+    : null;
+
+  const resultId = genUuid();
+  const now      = Math.floor(Date.now() / 1000);
+
+  await c.env.DB.prepare(
+    `INSERT INTO deck_match_result
+       (id, commit_id, content_hash, author_id, source, outcome,
+        opponent_archetype, match_date, created_at)
+     VALUES (?, ?, ?, ?, 'manual', ?, ?, ?, ?)`,
+  ).bind(resultId, commitId, commit.content_hash, userId, outcome, opponent, matchDate, now).run();
+
+  // Return updated win-rate for this commit.
+  const stats = await c.env.DB.prepare(
+    `SELECT outcome, COUNT(*) AS n FROM deck_match_result WHERE commit_id = ? GROUP BY outcome`,
+  ).bind(commitId).all<{ outcome: string; n: number }>();
+  const agg: Record<string, number> = { win: 0, loss: 0, draw: 0 };
+  for (const row of (stats.results ?? [])) agg[row.outcome] = row.n;
+
+  return c.json({
+    id: resultId, commitId, outcome,
+    wins: agg.win, losses: agg.loss, draws: agg.draw,
+  }, 201);
+});
+
+// GET /api/decks/:id/commits/:cId/results — list results for a specific commit
+app.get('/api/decks/:id/commits/:cId/results', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  const cId    = c.req.param('cId');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+  const commit = await c.env.DB.prepare(
+    `SELECT id FROM deck_commit WHERE id = ? AND deck_id = ?`,
+  ).bind(cId, deckId).first<{ id: string }>();
+  if (!commit) return c.json({ error: 'commit not found' }, 404);
+
+  const rows = await c.env.DB.prepare(
+    `SELECT id, outcome, opponent_archetype, match_date, created_at
+       FROM deck_match_result WHERE commit_id = ? ORDER BY created_at DESC`,
+  ).bind(cId).all<{
+    id: string; outcome: string; opponent_archetype: string | null;
+    match_date: number | null; created_at: number;
+  }>();
+
+  const results = rows.results ?? [];
+  const agg: Record<string, number> = { win: 0, loss: 0, draw: 0 };
+  for (const r of results) agg[r.outcome] = (agg[r.outcome] ?? 0) + 1;
+
+  return c.json({
+    commitId: cId,
+    results: results.map(r => ({
+      id: r.id,
+      outcome: r.outcome,
+      opponentArchetype: r.opponent_archetype,
+      matchDate: r.match_date,
+      createdAt: r.created_at,
+    })),
+    wins:   agg.win,
+    losses: agg.loss,
+    draws:  agg.draw,
+    total:  results.length,
+  });
 });
 
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
