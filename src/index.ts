@@ -2885,6 +2885,8 @@ app.get('/api/meta/archetypes', async (c) => {
     'Fabled Passage', 'Cavern of Souls', 'Secluded Courtyard',
     'Haunted Ridge', 'Sundown Pass', 'Shipwreck Marsh', 'Rockfall Vale',
     'Deathcap Glade', 'Dreamroot Cascade', 'Stormcarved Coast',
+    // Bloomburrow (BLB) utility lands
+    'Fountainport',
     // Any name ending in "Verge" is a Standard slow dual land (MKM onward)
   ]);
 
