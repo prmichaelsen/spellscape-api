@@ -41,6 +41,7 @@
 //
 //   POST   /api/decks/:id/results             → record a match result (Phase 2)
 //   GET    /api/decks/:id/commits/:cId/results → list results for a commit (Phase 2)
+//   GET    /api/decks/:id/matchups             → aggregate W/L/D by opponent (Phase 2)
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -4591,6 +4592,59 @@ app.get('/api/decks/:id/commits/:cId/results', async (c) => {
     draws:  agg.draw,
     total:  results.length,
   });
+});
+
+// GET /api/decks/:id/matchups — aggregate W/L/D by opponent across all commits
+app.get('/api/decks/:id/matchups', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+
+  const rows = await c.env.DB.prepare(
+    `SELECT dmr.opponent_archetype, dmr.outcome, COUNT(*) AS n
+       FROM deck_match_result dmr
+       JOIN deck_commit dc ON dc.id = dmr.commit_id
+      WHERE dc.deck_id = ? AND dmr.author_id = ?
+      GROUP BY dmr.opponent_archetype, dmr.outcome`,
+  ).bind(deckId, userId).all<{
+    opponent_archetype: string | null; outcome: string; n: number;
+  }>();
+
+  // Aggregate into {opponent -> {wins, losses, draws}}
+  const byOpponent: Record<string, {wins:number;losses:number;draws:number}> = {};
+  for (const row of (rows.results ?? [])) {
+    const key = row.opponent_archetype ?? '';
+    if (!byOpponent[key]) byOpponent[key] = {wins:0,losses:0,draws:0};
+    if (row.outcome === 'win')  byOpponent[key].wins  += row.n;
+    if (row.outcome === 'loss') byOpponent[key].losses += row.n;
+    if (row.outcome === 'draw') byOpponent[key].draws += row.n;
+  }
+
+  const matchups = Object.entries(byOpponent)
+    .map(([opponent, agg]) => ({
+      opponent: opponent || null,
+      wins: agg.wins, losses: agg.losses, draws: agg.draws,
+      total: agg.wins + agg.losses + agg.draws,
+    }))
+    .sort((a, b) => b.total - a.total);
+
+  const totals = matchups.reduce(
+    (acc, m) => ({
+      wins:   acc.wins   + m.wins,
+      losses: acc.losses + m.losses,
+      draws:  acc.draws  + m.draws,
+    }),
+    { wins: 0, losses: 0, draws: 0 },
+  );
+
+  return c.json({ matchups, totals });
 });
 
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
