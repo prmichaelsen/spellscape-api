@@ -4647,6 +4647,56 @@ app.get('/api/decks/:id/matchups', async (c) => {
   return c.json({ matchups, totals });
 });
 
+// GET /api/decks/:id/performance — W/L/D per commit on the active branch
+//   Returns commits in chronological order so the frontend can plot evolution.
+//   Commits with no recorded games still appear (wins=0, losses=0, draws=0).
+app.get('/api/decks/:id/performance', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+
+  const rows = await c.env.DB.prepare(`
+    SELECT
+      dc.id,
+      dc.message,
+      dc.created_at,
+      COUNT(CASE WHEN dmr.outcome = 'win'  THEN 1 END) AS wins,
+      COUNT(CASE WHEN dmr.outcome = 'loss' THEN 1 END) AS losses,
+      COUNT(CASE WHEN dmr.outcome = 'draw' THEN 1 END) AS draws
+    FROM deck_commit dc
+    LEFT JOIN deck_match_result dmr
+      ON dmr.commit_id = dc.id
+    WHERE dc.deck_id = ?
+      AND dc.branch_name = (
+        SELECT active_branch FROM decks WHERE id = ?
+      )
+    GROUP BY dc.id, dc.message, dc.created_at
+    ORDER BY dc.created_at ASC
+  `).bind(deckId, deckId).all<{
+    id: string; message: string; created_at: number;
+    wins: number; losses: number; draws: number;
+  }>();
+
+  const commits = (rows.results ?? []).map(r => ({
+    id:         r.id,
+    message:    r.message || 'Untitled commit',
+    created_at: r.created_at,
+    wins:       r.wins,
+    losses:     r.losses,
+    draws:      r.draws,
+    total:      r.wins + r.losses + r.draws,
+  }));
+
+  return c.json({ commits });
+});
+
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
 
 export default {
