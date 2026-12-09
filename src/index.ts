@@ -40,6 +40,7 @@
 //   POST   /api/admin/sync                    → trigger card cache sync + set probes (ADMIN_SECRET)
 //
 //   POST   /api/decks/:id/results             → record a match result (Phase 2)
+//   GET    /api/decks/:id/results             → recent match log across all commits (last 50)
 //   GET    /api/decks/:id/commits/:cId/results → list results for a commit (Phase 2)
 //   GET    /api/decks/:id/matchups             → aggregate W/L/D by opponent (Phase 2)
 
@@ -4695,6 +4696,44 @@ app.get('/api/decks/:id/performance', async (c) => {
   }));
 
   return c.json({ commits });
+});
+
+// GET /api/decks/:id/results — recent match log, last 50 games across all commits
+app.get('/api/decks/:id/results', async (c) => {
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: 'sign in first' }, 401);
+  const userId = session.user.id;
+  const deckId = c.req.param('id');
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+  const own = await c.env.DB.prepare(
+    `SELECT id FROM decks WHERE id = ? AND device_id = ?`,
+  ).bind(deckId, userId).first<{ id: string }>();
+  if (!own) return c.json({ error: 'deck not found' }, 404);
+
+  const rows = await c.env.DB.prepare(`
+    SELECT dmr.id, dmr.outcome, dmr.opponent_archetype,
+           dmr.created_at, dc.id AS commit_id, dc.message AS commit_message
+      FROM deck_match_result dmr
+      JOIN deck_commit dc ON dc.id = dmr.commit_id
+     WHERE dc.deck_id = ? AND dmr.author_id = ?
+     ORDER BY dmr.created_at DESC
+     LIMIT 50
+  `).bind(deckId, userId).all<{
+    id: string; outcome: string; opponent_archetype: string | null;
+    created_at: number; commit_id: string; commit_message: string;
+  }>();
+
+  return c.json({
+    results: (rows.results ?? []).map(r => ({
+      id:                r.id,
+      outcome:           r.outcome,
+      opponentArchetype: r.opponent_archetype,
+      createdAt:         r.created_at,
+      commitId:          r.commit_id,
+      commitMessage:     r.commit_message || 'Untitled commit',
+    })),
+  });
 });
 
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
