@@ -4736,6 +4736,57 @@ app.get('/api/decks/:id/results', async (c) => {
   });
 });
 
+// GET /api/stats/archetypes
+// Community archetype encounter stats. Aggregates opponent_archetype from
+// all recorded match results across all users.  No auth required.
+// Returns: { archetypes: [...], total_games: N }
+//   archetype rows: { archetype, games, wins, losses, draws, win_rate }
+// Limited to archetypes with >= 2 encounters to filter noise.
+app.get('/api/stats/archetypes', async (c) => {
+  const rows = await c.env.DB.prepare(`
+    SELECT
+      opponent_archetype            AS archetype,
+      COUNT(*)                      AS games,
+      SUM(CASE WHEN outcome = 'win'  THEN 1 ELSE 0 END) AS wins,
+      SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+      SUM(CASE WHEN outcome = 'draw' THEN 1 ELSE 0 END) AS draws
+    FROM deck_match_result
+    WHERE opponent_archetype IS NOT NULL
+      AND TRIM(opponent_archetype) != ''
+    GROUP BY opponent_archetype
+    HAVING COUNT(*) >= 2
+    ORDER BY games DESC
+    LIMIT 15
+  `).all<{
+    archetype: string;
+    games: number;
+    wins: number;
+    losses: number;
+    draws: number;
+  }>();
+
+  const totalRow = await c.env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM deck_match_result
+    WHERE opponent_archetype IS NOT NULL
+      AND TRIM(opponent_archetype) != ''
+  `).first<{ total: number }>();
+
+  const archetypes = (rows.results ?? []).map(r => ({
+    archetype: r.archetype,
+    games:     r.games,
+    wins:      r.wins,
+    losses:    r.losses,
+    draws:     r.draws,
+    win_rate:  r.games > 0 ? Math.round((r.wins / r.games) * 100) : 0,
+  }));
+
+  return c.json({
+    archetypes,
+    total_games: totalRow?.total ?? 0,
+  });
+});
+
 // ── Default export with both fetch (HTTP) and scheduled (cron) ────────────────
 
 export default {
