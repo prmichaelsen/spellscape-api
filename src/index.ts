@@ -101,6 +101,7 @@ const EXPLAIN_DAILY_LIMIT   = 20;    // per-user explain limit per day
 const SIDEBOARD_DAILY_LIMIT = 5;     // per-user sideboard guide limit per day
 const SIDEBOARD_MAX         = 15;    // max sideboard cards
 const UPGRADE_DAILY_LIMIT   = 3;     // per-user upgrade path limit per day
+const COACH_DAILY_LIMIT     = 2;     // per-user deck coach limit per day
 const BASIC_LANDS = new Set([        // exempt from copy limits and backfill source
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
 ]);
@@ -2645,6 +2646,220 @@ app.post('/api/ai/upgrade', async (c) => {
   return c.json({
     upgrades: result.upgrades,
     notes:    result.notes ?? '',
+  });
+});
+
+// ── AI: Deck Coach ────────────────────────────────────────────────────────────
+//
+// POST /api/ai/coach
+// Given the user's saved deck and their recorded match history, returns
+// personalised coaching advice: matchup-specific card adjustments and
+// general strategic tips.  Requires ≥3 recorded games across all matchups.
+// Rate-limited: global daily cap + monthly per-user cap + 2/day per user.
+
+interface CoachMatchupAdvice {
+  opponent:    string;
+  win_rate:    number;   // 0–100
+  assessment:  string;   // "favorable" | "unfavorable" | "even"
+  suggestions: string[]; // 2–3 specific tips
+}
+
+interface CoachResult {
+  summary:         string;
+  matchup_advice:  CoachMatchupAdvice[];
+  general_tips:    string[];
+}
+
+app.post('/api/ai/coach', async (c) => {
+  if (!c.env.GATEWAY_TOKEN) {
+    return c.json({ error: 'AI unavailable: gateway not configured' }, 503);
+  }
+
+  // 1. Auth
+  const auth    = makeAuth(c.env);
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) {
+    return c.json({ error: 'sign in to use AI coach' }, 401);
+  }
+  const userId  = session.user.id;
+  const username = (session.user as unknown as { username?: string }).username ?? session.user.name;
+  if (!username) return c.json({ error: 'account has no username' }, 400);
+
+  // 2. Allowlist
+  const allowed = await c.env.DB.prepare(
+    `SELECT 1 FROM ai_allowlist WHERE username = ?`
+  ).bind(username).first();
+  if (!allowed) {
+    return c.json({ error: 'AI features are coming soon for your account.' }, 403);
+  }
+
+  // Check unlimited flag
+  const isUnlimited = await getUserAiUnlimited(c.env.DB, username);
+
+  // 3. Global daily cap
+  const dayKey   = `ai:daily:${currentDate()}`;
+  const dayTotal = parseFloat((await c.env.AI_KV.get(dayKey)) ?? '0');
+  if (!isUnlimited && dayTotal >= DAILY_GLOBAL_USD) {
+    return c.json({ error: 'AI is temporarily unavailable — daily limit reached. Try again tomorrow.' }, 429);
+  }
+
+  // 4. Monthly per-user cap
+  const month     = currentMonth();
+  const userUsage = await c.env.DB.prepare(
+    `SELECT cost_usd FROM ai_usage WHERE username = ? AND month = ?`
+  ).bind(username, month).first<{ cost_usd: number }>();
+  if (!isUnlimited && (userUsage?.cost_usd ?? 0) >= MONTHLY_LIMIT_USD) {
+    return c.json({ error: `Monthly AI limit reached ($${MONTHLY_LIMIT_USD.toFixed(2)}). Resets next month.` }, 429);
+  }
+
+  // 5. Per-user daily coach limit
+  const coachDayKey   = `ai:coach:${username}:${currentDate()}`;
+  const coachDayCount = parseInt((await c.env.AI_KV.get(coachDayKey)) ?? '0', 10);
+  if (!isUnlimited && coachDayCount >= COACH_DAILY_LIMIT) {
+    return c.json({ error: `Deck coach limit reached (${COACH_DAILY_LIMIT}/day). Try again tomorrow.` }, 429);
+  }
+
+  // 6. Parse request
+  const body = await c.req.json() as {
+    deck_id?: unknown;
+    format?:  unknown;
+  };
+  const deckId = String(body.deck_id ?? '').trim();
+  const format = String(body.format  ?? '').trim().slice(0, 40);
+
+  if (!isValidUuid(deckId)) return c.json({ error: 'invalid deck id' }, 400);
+
+  // 7. Fetch deck from D1
+  const deckRow = await c.env.DB.prepare(
+    `SELECT decklist FROM decks WHERE id = ? AND device_id = ?`
+  ).bind(deckId, userId).first<{ decklist: string }>();
+  if (!deckRow) return c.json({ error: 'deck not found' }, 404);
+
+  // 8. Fetch matchup stats from D1
+  const matchupRows = await c.env.DB.prepare(
+    `SELECT dmr.opponent_archetype, dmr.outcome, COUNT(*) AS n
+       FROM deck_match_result dmr
+       JOIN deck_commit dc ON dc.id = dmr.commit_id
+      WHERE dc.deck_id = ? AND dmr.author_id = ?
+      GROUP BY dmr.opponent_archetype, dmr.outcome`
+  ).bind(deckId, userId).all<{
+    opponent_archetype: string | null; outcome: string; n: number;
+  }>();
+
+  // Aggregate into {opponent -> {wins, losses, draws}}
+  const byOpponent: Record<string, { wins: number; losses: number; draws: number }> = {};
+  for (const row of (matchupRows.results ?? [])) {
+    const key = row.opponent_archetype ?? 'Unknown';
+    if (!byOpponent[key]) byOpponent[key] = { wins: 0, losses: 0, draws: 0 };
+    if (row.outcome === 'win')  byOpponent[key].wins  += row.n;
+    if (row.outcome === 'loss') byOpponent[key].losses += row.n;
+    if (row.outcome === 'draw') byOpponent[key].draws += row.n;
+  }
+
+  const matchups = Object.entries(byOpponent).map(([opponent, agg]) => ({
+    opponent,
+    wins:   agg.wins,
+    losses: agg.losses,
+    draws:  agg.draws,
+    total:  agg.wins + agg.losses + agg.draws,
+    win_rate: agg.wins + agg.losses + agg.draws > 0
+      ? Math.round(100 * agg.wins / (agg.wins + agg.losses + agg.draws))
+      : 0,
+  })).sort((a, b) => b.total - a.total);
+
+  const totalGames = matchups.reduce((acc, m) => acc + m.total, 0);
+  if (totalGames < 3) {
+    return c.json({ error: 'Record at least 3 games to unlock AI coaching.' }, 422);
+  }
+
+  // 9. Build prompt
+  const deckLines = deckRow.decklist
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .slice(0, 80)
+    .join('\n');
+
+  const matchupSummary = matchups.map(m =>
+    `${m.opponent}: ${m.wins}W/${m.losses}L/${m.draws}D (${m.win_rate}% WR, ${m.total} games)`
+  ).join('\n');
+
+  const systemPrompt =
+    'You are a Magic: The Gathering deck coach. ' +
+    'Given a player\'s deck and their recorded match results, provide actionable coaching advice. ' +
+    'Be specific: name cards they should consider adding or removing for each difficult matchup. ' +
+    'Use exact Oracle card names. Keep suggestions practical for the stated format. ' +
+    'Each suggestion should be under 20 words. Be direct and honest about weaknesses.';
+
+  let userMsg = '';
+  if (format) userMsg += `Format: ${format}\n`;
+  userMsg += `\nDeck:\n${deckLines}\n\nMatch history:\n${matchupSummary}\n\n`;
+  userMsg += 'Provide coaching for each matchup (especially losing ones) and 2–3 general tips.';
+
+  // 10. Schema
+  const coachSchema = {
+    type: 'object' as const,
+    properties: {
+      summary: {
+        type: 'string' as const,
+        description: 'Overall assessment of the deck\'s performance (2–3 sentences).',
+      },
+      matchup_advice: {
+        type: 'array' as const,
+        items: {
+          type: 'object' as const,
+          properties: {
+            opponent:    { type: 'string'  as const, description: 'Opponent archetype name.' },
+            win_rate:    { type: 'number'  as const, description: 'Win rate 0–100.' },
+            assessment:  { type: 'string'  as const, description: '"favorable", "unfavorable", or "even".' },
+            suggestions: {
+              type: 'array' as const,
+              items: { type: 'string' as const, description: 'Specific tip or card swap (≤20 words).' },
+              description: '2–3 specific suggestions for this matchup.',
+            },
+          },
+          required: ['opponent', 'win_rate', 'assessment', 'suggestions'] as const,
+          additionalProperties: false as const,
+        },
+      },
+      general_tips: {
+        type: 'array' as const,
+        items: { type: 'string' as const, description: 'General deck improvement tip (≤20 words).' },
+        description: '2–3 general tips not tied to a specific matchup.',
+      },
+    },
+    required: ['summary', 'matchup_advice', 'general_tips'] as const,
+    additionalProperties: false as const,
+  };
+
+  // 11. Call AI
+  const { result, tokens } = await callGatewayStructured<CoachResult>(
+    c.env.GATEWAY_TOKEN!, systemPrompt, userMsg, coachSchema, 1000,
+  );
+
+  if (!result || !Array.isArray(result.matchup_advice)) {
+    return c.json({ error: 'AI did not return coaching advice. Try again.' }, 500);
+  }
+
+  // 12. Record usage
+  const aiTokens: AiUsageTokens = {
+    input_tokens:                tokens.input_tokens                ?? 0,
+    output_tokens:               tokens.output_tokens               ?? 0,
+    cache_creation_input_tokens: tokens.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens:     tokens.cache_read_input_tokens     ?? 0,
+  };
+  await recordAiUsage(c.env.DB, c.env.AI_KV, username, aiTokens, dayTotal, isUnlimited);
+  await c.env.AI_KV.put(coachDayKey, String(coachDayCount + 1), { expirationTtl: 86400 * 2 });
+
+  console.log(
+    `[AI coach] user=${username} deck=${deckId} games=${totalGames} ` +
+    `input=${aiTokens.input_tokens} output=${aiTokens.output_tokens}`,
+  );
+
+  return c.json({
+    summary:        result.summary ?? '',
+    matchup_advice: result.matchup_advice,
+    general_tips:   result.general_tips ?? [],
   });
 });
 
